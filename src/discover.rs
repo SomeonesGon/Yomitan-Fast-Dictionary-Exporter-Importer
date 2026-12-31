@@ -269,7 +269,9 @@ pub fn ini_profile_paths(root: &Path) -> Vec<PathBuf> {
 /// Homes to search. When run as root (for example with sudo), also search the
 /// normal user's home, because the browser profiles are there.
 pub fn home_dirs() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
     let mut homes = vec![util::home_dir()];
+    #[cfg(unix)]
     if util::is_root() {
         let mut candidates: Vec<PathBuf> = Vec::new();
         let sudo_user = env::var("SUDO_USER")
@@ -302,6 +304,7 @@ pub fn home_dirs() -> Vec<PathBuf> {
 /// Home folder for default output paths. Use the normal user's home when the
 /// app runs as root with sudo, so the user can find the files.
 pub fn output_home() -> PathBuf {
+    #[cfg(unix)]
     if util::is_root() {
         let sudo_user = env::var("SUDO_USER")
             .ok()
