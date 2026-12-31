@@ -227,6 +227,7 @@ fn for_each_row(
 // JSON conversion for the Dexie collection export
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn escape_keypath(key: &str) -> String {
     key.replace('~', "~0").replace('.', "~1")
 }
@@ -242,6 +243,7 @@ fn b64(bytes: &[u8]) -> String {
 
 /// Convert a decoded Firefox value to plain JSON, recording special types in
 /// type_map the same way Dexie's exporter does.
+#[cfg(test)]
 fn to_plain(
     value: &JsValue,
     path: &str,
@@ -358,6 +360,7 @@ fn to_plain(
     }
 }
 
+#[cfg(test)]
 fn key_to_plain(key: &JsValue) -> Value {
     match key {
         JsValue::Int(i) => Value::Number(Number::from(*i)),
@@ -374,6 +377,7 @@ fn key_to_plain(key: &JsValue) -> Value {
     }
 }
 
+#[cfg(test)]
 pub fn encode_inbound_row(value: &JsValue, blobs: &[JsValue]) -> Value {
     let mut type_map = Map::new();
     let plain = match to_plain(value, "", &mut type_map, blobs) {
@@ -400,6 +404,7 @@ pub fn encode_inbound_row(value: &JsValue, blobs: &[JsValue]) -> Value {
     }
 }
 
+#[cfg(test)]
 pub fn encode_outbound_row(key: &JsValue, value: &JsValue, blobs: &[JsValue]) -> Value {
     let mut type_map = Map::new();
     let plain = match to_plain(value, "1", &mut type_map, blobs) {
@@ -417,6 +422,241 @@ pub fn encode_outbound_row(key: &JsValue, value: &JsValue, blobs: &[JsValue]) ->
     outer_types.insert("$".into(), Value::Object(wrapper));
     inner.insert("$types".into(), Value::Object(outer_types));
     Value::Object(inner)
+}
+
+fn push_escaped_keypath(buf: &mut String, key: &str) {
+    if !buf.is_empty() {
+        buf.push('.');
+    }
+    if !key.contains('~') && !key.contains('.') {
+        buf.push_str(key);
+        return;
+    }
+    for ch in key.chars() {
+        match ch {
+            '~' => buf.push_str("~0"),
+            '.' => buf.push_str("~1"),
+            _ => buf.push(ch),
+        }
+    }
+}
+
+fn write_types_map<W: Write>(out: &mut W, types: &[(String, &'static str)]) -> io::Result<()> {
+    out.write_all(b"{")?;
+    for (idx, (path, kind)) in types.iter().enumerate() {
+        if idx > 0 {
+            out.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *out, path).map_err(io::Error::other)?;
+        out.write_all(b":")?;
+        serde_json::to_writer(&mut *out, kind).map_err(io::Error::other)?;
+    }
+    out.write_all(b"}")
+}
+
+fn write_key_plain<W: Write>(out: &mut W, key: &JsValue) -> io::Result<()> {
+    match key {
+        JsValue::Int(i) => serde_json::to_writer(&mut *out, i).map_err(io::Error::other),
+        JsValue::BigInt(i) => {
+            let v = *i as i64;
+            serde_json::to_writer(&mut *out, &v).map_err(io::Error::other)
+        }
+        JsValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+            let v = *f as i64;
+            serde_json::to_writer(&mut *out, &v).map_err(io::Error::other)
+        }
+        JsValue::Float(f) => {
+            let n = Number::from_f64(*f).unwrap_or_else(|| 0.into());
+            serde_json::to_writer(&mut *out, &n).map_err(io::Error::other)
+        }
+        JsValue::Str(s) => serde_json::to_writer(&mut *out, s).map_err(io::Error::other),
+        JsValue::Bool(b) => out.write_all(if *b { b"true" } else { b"false" }),
+        JsValue::Bytes(bytes) => {
+            let encoded = b64(bytes);
+            serde_json::to_writer(&mut *out, &encoded).map_err(io::Error::other)
+        }
+        JsValue::Null => out.write_all(b"null"),
+        other => {
+            let s = other.to_string();
+            serde_json::to_writer(&mut *out, &s).map_err(io::Error::other)
+        }
+    }
+}
+
+fn write_plain_js<W: Write>(
+    out: &mut W,
+    value: &JsValue,
+    path_buf: &mut String,
+    types: &mut Vec<(String, &'static str)>,
+    blobs: &[JsValue],
+) -> io::Result<()> {
+    match value {
+        JsValue::Null | JsValue::Undefined => out.write_all(b"null"),
+        JsValue::Bool(b) => out.write_all(if *b { b"true" } else { b"false" }),
+        JsValue::Int(i) => serde_json::to_writer(&mut *out, i).map_err(io::Error::other),
+        JsValue::BigInt(i) => {
+            if let Ok(v) = i64::try_from(*i) {
+                serde_json::to_writer(&mut *out, &v).map_err(io::Error::other)
+            } else {
+                let n = Number::from_f64(*i as f64).unwrap_or_else(|| 0.into());
+                serde_json::to_writer(&mut *out, &n).map_err(io::Error::other)
+            }
+        }
+        JsValue::Float(f) => {
+            if f.is_nan() {
+                types.push((path_buf.clone(), "nan"));
+                out.write_all(b"\"NaN\"")
+            } else if *f == f64::INFINITY {
+                types.push((path_buf.clone(), "infinity"));
+                out.write_all(b"\"Infinity\"")
+            } else if *f == f64::NEG_INFINITY {
+                types.push((path_buf.clone(), "negativeInfinity"));
+                out.write_all(b"\"-Infinity\"")
+            } else {
+                let n = Number::from_f64(*f).unwrap_or_else(|| 0.into());
+                serde_json::to_writer(&mut *out, &n).map_err(io::Error::other)
+            }
+        }
+        JsValue::Str(s) => serde_json::to_writer(&mut *out, s).map_err(io::Error::other),
+        JsValue::Bytes(bytes) => {
+            types.push((path_buf.clone(), "arraybuffer"));
+            let encoded = b64(bytes);
+            serde_json::to_writer(&mut *out, &encoded).map_err(io::Error::other)
+        }
+        JsValue::Date(ms) => {
+            types.push((path_buf.clone(), "date"));
+            let v = ms.round() as i64;
+            serde_json::to_writer(&mut *out, &v).map_err(io::Error::other)
+        }
+        JsValue::Object(entries) => {
+            out.write_all(b"{")?;
+            let saved = path_buf.len();
+            let mut first = true;
+            for (key, item) in entries {
+                if is_js_undefined(item, blobs) {
+                    continue;
+                }
+                if !first {
+                    out.write_all(b",")?;
+                }
+                first = false;
+                serde_json::to_writer(&mut *out, key).map_err(io::Error::other)?;
+                out.write_all(b":")?;
+                push_escaped_keypath(path_buf, key);
+                write_plain_js(out, item, path_buf, types, blobs)?;
+                path_buf.truncate(saved);
+            }
+            out.write_all(b"}")
+        }
+        JsValue::Array(items) | JsValue::Set(items) => {
+            out.write_all(b"[")?;
+            let saved = path_buf.len();
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.write_all(b",")?;
+                }
+                if !path_buf.is_empty() {
+                    path_buf.push('.');
+                }
+                use std::fmt::Write as _;
+                let _ = write!(path_buf, "{index}");
+                write_plain_js(out, item, path_buf, types, blobs)?;
+                path_buf.truncate(saved);
+            }
+            out.write_all(b"]")?;
+            types.push((path_buf.clone(), "arrayNonindexKeys"));
+            Ok(())
+        }
+        JsValue::Blob { index } => match resolve_blob(*index, blobs) {
+            Some(JsValue::Bytes(bytes)) => {
+                types.push((path_buf.clone(), "arraybuffer"));
+                let encoded = b64(bytes);
+                serde_json::to_writer(&mut *out, &encoded).map_err(io::Error::other)
+            }
+            Some(other) => write_plain_js(out, other, path_buf, types, blobs),
+            None => out.write_all(b"null"),
+        },
+        JsValue::RegExp { pattern, flags } => {
+            types.push((path_buf.clone(), "regexp"));
+            out.write_all(b"{\"source\":")?;
+            serde_json::to_writer(&mut *out, pattern).map_err(io::Error::other)?;
+            out.write_all(b",\"flags\":")?;
+            serde_json::to_writer(&mut *out, flags).map_err(io::Error::other)?;
+            out.write_all(b"}")
+        }
+        JsValue::Other(text) => serde_json::to_writer(&mut *out, text).map_err(io::Error::other),
+    }
+}
+
+fn write_inbound_row<W: Write>(
+    out: &mut W,
+    value: &JsValue,
+    blobs: &[JsValue],
+    path_buf: &mut String,
+    types: &mut Vec<(String, &'static str)>,
+) -> io::Result<()> {
+    path_buf.clear();
+    types.clear();
+    let resolved = match value {
+        JsValue::Blob { index } => resolve_blob(*index, blobs).unwrap_or(&JsValue::Null),
+        other => other,
+    };
+    if let JsValue::Object(entries) = resolved {
+        out.write_all(b"{")?;
+        let mut first = true;
+        for (key, item) in entries {
+            if is_js_undefined(item, blobs) {
+                continue;
+            }
+            if !first {
+                out.write_all(b",")?;
+            }
+            first = false;
+            serde_json::to_writer(&mut *out, key).map_err(io::Error::other)?;
+            out.write_all(b":")?;
+            push_escaped_keypath(path_buf, key);
+            write_plain_js(out, item, path_buf, types, blobs)?;
+            path_buf.clear();
+        }
+        if !types.is_empty() {
+            if !first {
+                out.write_all(b",")?;
+            }
+            out.write_all(b"\"$types\":")?;
+            write_types_map(out, types)?;
+        }
+        out.write_all(b"}")
+    } else {
+        out.write_all(b"{\"$\":")?;
+        write_plain_js(out, resolved, path_buf, types, blobs)?;
+        if !types.is_empty() {
+            out.write_all(b",\"$types\":{\"$\":")?;
+            write_types_map(out, types)?;
+            out.write_all(b"}")?;
+        }
+        out.write_all(b"}")
+    }
+}
+
+fn write_outbound_row<W: Write>(
+    out: &mut W,
+    key: &JsValue,
+    value: &JsValue,
+    blobs: &[JsValue],
+    path_buf: &mut String,
+    types: &mut Vec<(String, &'static str)>,
+) -> io::Result<()> {
+    path_buf.clear();
+    path_buf.push('1');
+    types.clear();
+    types.push((String::new(), "arrayNonindexKeys"));
+    out.write_all(b"{\"$\":[")?;
+    write_key_plain(out, key)?;
+    out.write_all(b",")?;
+    write_plain_js(out, value, path_buf, types, blobs)?;
+    out.write_all(b"],\"$types\":{\"$\":")?;
+    write_types_map(out, types)?;
+    out.write_all(b"}}")
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,57 +1455,317 @@ pub fn export_collection(
     ));
     let result = (|| -> Result<(), String> {
         let file = File::create(&tmp_path).map_err(io_msg)?;
-        let mut out = BufWriter::with_capacity(1024 * 1024, file);
-        out.write_all(b"{\"formatName\":\"dexie\",\"formatVersion\":1,\"data\":{")
-            .map_err(io_msg)?;
-        out.write_all(b"\"databaseName\":\"dict\",")
-            .map_err(io_msg)?;
-        write!(out, "\"databaseVersion\":{DATABASE_VERSION},\"tables\":").map_err(io_msg)?;
-        serde_json::to_writer(&mut out, &Value::Array(table_meta)).map_err(io_msg)?;
-        out.write_all(b",\"data\":[").map_err(io_msg)?;
+        let out_state = Mutex::new((BufWriter::with_capacity(4 * 1024 * 1024, file), false));
+        {
+            let out = &mut out_state.lock().unwrap().0;
+            out.write_all(b"{\"formatName\":\"dexie\",\"formatVersion\":1,\"data\":{")
+                .map_err(io_msg)?;
+            out.write_all(b"\"databaseName\":\"dict\",")
+                .map_err(io_msg)?;
+            write!(out, "\"databaseVersion\":{DATABASE_VERSION},\"tables\":").map_err(io_msg)?;
+            serde_json::to_writer(&mut *out, &Value::Array(table_meta)).map_err(io_msg)?;
+            out.write_all(b",\"data\":[").map_err(io_msg)?;
+        }
+        let decode_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        const COLLECTION_CHUNK_SIZE: i64 = 4096;
         let mut first_table = true;
         let mut total_done: usize = 0;
         for (name, _schema, inbound) in TABLES {
-            if !first_table {
-                out.write_all(b",").map_err(io_msg)?;
+            {
+                let mut guard = out_state.lock().unwrap();
+                let out = &mut guard.0;
+                if !first_table {
+                    out.write_all(b",").map_err(io_msg)?;
+                }
+                first_table = false;
+                out.write_all(b"{\"tableName\":").map_err(io_msg)?;
+                serde_json::to_writer(&mut *out, &Value::String((*name).into())).map_err(io_msg)?;
+                write!(
+                    out,
+                    ",\"inbound\":{},\"rows\":[",
+                    if *inbound { "true" } else { "false" }
+                )
+                .map_err(io_msg)?;
+                guard.1 = false;
             }
-            first_table = false;
-            out.write_all(b"{\"tableName\":").map_err(io_msg)?;
-            serde_json::to_writer(&mut out, &Value::String((*name).into())).map_err(io_msg)?;
-            write!(
-                out,
-                ",\"inbound\":{},\"rows\":[",
-                if *inbound { "true" } else { "false" }
-            )
-            .map_err(io_msg)?;
             if let Some(store_id) = store_id_for(&stores, name) {
-                let mut written = 0usize;
-                for_each_row(
-                    &conn,
-                    store_id,
-                    sqlite_path,
-                    !*inbound,
-                    true,
-                    |key, value, blobs| {
-                        let row = if *inbound {
-                            encode_inbound_row(&value, &blobs)
-                        } else {
-                            encode_outbound_row(&key, &value, &blobs)
-                        };
-                        if written > 0 {
-                            out.write_all(b",").map_err(io_msg)?;
+                let rowid_range: Option<(i64, i64)> = conn
+                    .query_row(
+                        "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM object_data WHERE object_store_id = ?",
+                        [store_id],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, Option<i64>>(1)?,
+                                r.get::<_, Option<i64>>(2)?,
+                            ))
+                        },
+                    )
+                    .ok()
+                    .and_then(|(count, min_id, max_id)| match (min_id, max_id) {
+                        (Some(lo), Some(hi))
+                            if count >= COLLECTION_CHUNK_SIZE
+                                && (hi - lo) <= count.saturating_mul(4) =>
+                        {
+                            Some((lo, hi))
                         }
-                        serde_json::to_writer(&mut out, &row).map_err(io_msg)?;
-                        written += 1;
-                        print_count(log, &mut total_done);
-                        Ok(())
-                    },
-                )?;
+                        _ => None,
+                    });
+
+                if let Some((min_rowid, max_rowid)) = rowid_range {
+                    let next_rowid = AtomicI64::new(min_rowid);
+                    let next_rowid_ref = &next_rowid;
+                    let first_err: Mutex<Option<String>> = Mutex::new(None);
+                    let first_err_ref = &first_err;
+                    let out_ref = &out_state;
+                    let need_key = !*inbound;
+                    let (progress_tx, progress_rx) = mpsc::channel::<usize>();
+
+                    std::thread::scope(|scope| {
+                        for _ in 0..decode_workers {
+                            let progress_tx = progress_tx.clone();
+                            scope.spawn(move || {
+                                let worker_conn = match connect_snapshot(sqlite_path) {
+                                    Ok(c) => c,
+                                    Err(err) => {
+                                        let mut slot = first_err_ref.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(err);
+                                        }
+                                        return;
+                                    }
+                                };
+                                let sql = if need_key {
+                                    "SELECT key, data, file_ids FROM object_data WHERE +object_store_id = ? AND rowid BETWEEN ? AND ?"
+                                } else {
+                                    "SELECT NULL, data, file_ids FROM object_data WHERE +object_store_id = ? AND rowid BETWEEN ? AND ?"
+                                };
+                                let mut stmt = match worker_conn.prepare(sql) {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        let mut slot = first_err_ref.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(io_msg(err));
+                                        }
+                                        return;
+                                    }
+                                };
+                                let mut batch_buf = Vec::with_capacity(512 * 1024);
+                                let mut scratch = Vec::with_capacity(16 * 1024);
+                                let mut int_key_buf = Vec::new();
+                                let mut int_data_buf = Vec::new();
+                                let mut path_buf = String::with_capacity(128);
+                                let mut types = Vec::with_capacity(16);
+                                loop {
+                                    if first_err_ref.lock().unwrap().is_some() {
+                                        break;
+                                    }
+                                    let start = next_rowid_ref
+                                        .fetch_add(COLLECTION_CHUNK_SIZE, Ordering::Relaxed);
+                                    if start > max_rowid {
+                                        break;
+                                    }
+                                    let end = (start + COLLECTION_CHUNK_SIZE - 1).min(max_rowid);
+                                    let mut rows = match stmt.query([store_id, start, end]) {
+                                        Ok(r) => r,
+                                        Err(err) => {
+                                            let mut slot = first_err_ref.lock().unwrap();
+                                            if slot.is_none() {
+                                                *slot = Some(io_msg(err));
+                                            }
+                                            return;
+                                        }
+                                    };
+                                    batch_buf.clear();
+                                    let mut chunk_count = 0usize;
+                                    loop {
+                                        let row = match rows.next() {
+                                            Ok(Some(r)) => r,
+                                            Ok(None) => break,
+                                            Err(err) => {
+                                                let mut slot = first_err_ref.lock().unwrap();
+                                                if slot.is_none() {
+                                                    *slot = Some(io_msg(err));
+                                                }
+                                                return;
+                                            }
+                                        };
+                                        let raw_key: &[u8] = if need_key {
+                                            match row.get_ref(0) {
+                                                Ok(ValueRef::Blob(b) | ValueRef::Text(b)) => b,
+                                                Ok(ValueRef::Integer(i)) => {
+                                                    int_key_buf.clear();
+                                                    use std::io::Write as _;
+                                                    let _ = write!(int_key_buf, "{i}");
+                                                    &int_key_buf
+                                                }
+                                                Ok(_) => &[],
+                                                Err(err) => {
+                                                    let mut slot = first_err_ref.lock().unwrap();
+                                                    if slot.is_none() {
+                                                        *slot = Some(io_msg(err));
+                                                    }
+                                                    return;
+                                                }
+                                            }
+                                        } else {
+                                            &[]
+                                        };
+                                        let raw_data: Option<&[u8]> = match row.get_ref(1) {
+                                            Ok(ValueRef::Blob(b) | ValueRef::Text(b)) => Some(b),
+                                            Ok(ValueRef::Integer(i)) => {
+                                                int_data_buf.clear();
+                                                use std::io::Write as _;
+                                                let _ = write!(int_data_buf, "{i}");
+                                                Some(&int_data_buf)
+                                            }
+                                            Ok(_) => None,
+                                            Err(err) => {
+                                                let mut slot = first_err_ref.lock().unwrap();
+                                                if slot.is_none() {
+                                                    *slot = Some(io_msg(err));
+                                                }
+                                                return;
+                                            }
+                                        };
+                                        let file_ids_owned: String;
+                                        let file_ids: &str = match row.get_ref(2) {
+                                            Ok(ValueRef::Null) => "",
+                                            Ok(ValueRef::Text(b) | ValueRef::Blob(b))
+                                                if b.is_empty() =>
+                                            {
+                                                ""
+                                            }
+                                            Ok(other) => {
+                                                file_ids_owned = text_from_ref(other);
+                                                &file_ids_owned
+                                            }
+                                            Err(err) => {
+                                                let mut slot = first_err_ref.lock().unwrap();
+                                                if slot.is_none() {
+                                                    *slot = Some(io_msg(err));
+                                                }
+                                                return;
+                                            }
+                                        };
+                                        let (key, value, blobs) = decode_row_with_scratch(
+                                            raw_key,
+                                            raw_data,
+                                            file_ids,
+                                            sqlite_path,
+                                            need_key,
+                                            &mut scratch,
+                                        );
+                                        if chunk_count > 0 {
+                                            batch_buf.push(b',');
+                                        }
+                                        let write_res = if need_key {
+                                            write_outbound_row(
+                                                &mut batch_buf,
+                                                &key,
+                                                &value,
+                                                &blobs,
+                                                &mut path_buf,
+                                                &mut types,
+                                            )
+                                        } else {
+                                            write_inbound_row(
+                                                &mut batch_buf,
+                                                &value,
+                                                &blobs,
+                                                &mut path_buf,
+                                                &mut types,
+                                            )
+                                        };
+                                        if let Err(err) = write_res {
+                                            let mut slot = first_err_ref.lock().unwrap();
+                                            if slot.is_none() {
+                                                *slot = Some(io_msg(err));
+                                            }
+                                            return;
+                                        }
+                                        chunk_count += 1;
+                                    }
+                                    if chunk_count > 0 {
+                                        let mut guard = out_ref.lock().unwrap();
+                                        if guard.1 {
+                                            if let Err(err) = guard.0.write_all(b",") {
+                                                let mut slot = first_err_ref.lock().unwrap();
+                                                if slot.is_none() {
+                                                    *slot = Some(io_msg(err));
+                                                }
+                                                return;
+                                            }
+                                        }
+                                        if let Err(err) = guard.0.write_all(&batch_buf) {
+                                            let mut slot = first_err_ref.lock().unwrap();
+                                            if slot.is_none() {
+                                                *slot = Some(io_msg(err));
+                                            }
+                                            return;
+                                        }
+                                        guard.1 = true;
+                                        let _ = progress_tx.send(chunk_count);
+                                    }
+                                }
+                            });
+                        }
+                        drop(progress_tx);
+                        for count in progress_rx {
+                            for _ in 0..count {
+                                print_count(log, &mut total_done);
+                            }
+                        }
+                    });
+                    if let Some(err) = first_err.into_inner().unwrap() {
+                        return Err(err);
+                    }
+                } else {
+                    let mut path_buf = String::with_capacity(128);
+                    let mut types = Vec::with_capacity(16);
+                    let mut guard = out_state.lock().unwrap();
+                    let (out, has_written) = &mut *guard;
+                    for_each_row(
+                        &conn,
+                        store_id,
+                        sqlite_path,
+                        !*inbound,
+                        false,
+                        |key, value, blobs| {
+                            if *has_written {
+                                out.write_all(b",").map_err(io_msg)?;
+                            }
+                            if *inbound {
+                                write_inbound_row(out, &value, &blobs, &mut path_buf, &mut types)
+                                    .map_err(io_msg)?;
+                            } else {
+                                write_outbound_row(
+                                    out,
+                                    &key,
+                                    &value,
+                                    &blobs,
+                                    &mut path_buf,
+                                    &mut types,
+                                )
+                                .map_err(io_msg)?;
+                            }
+                            *has_written = true;
+                            print_count(log, &mut total_done);
+                            Ok(())
+                        },
+                    )?;
+                }
             }
-            out.write_all(b"]}").map_err(io_msg)?;
+            out_state.lock().unwrap().0.write_all(b"]}").map_err(io_msg)?;
         }
-        out.write_all(b"]}}\n").map_err(io_msg)?;
-        out.flush().map_err(io_msg)?;
+        {
+            let out = &mut out_state.lock().unwrap().0;
+            out.write_all(b"]}}\n").map_err(io_msg)?;
+            out.flush().map_err(io_msg)?;
+        }
         replace_file(&tmp_path, output_path).map_err(io_msg)?;
         Ok(())
     })();
@@ -2049,20 +2549,36 @@ mod tests {
 
     #[test]
     fn inbound_row_matches_yomitan_format() {
-        let row = encode_inbound_row(&sample_value(), &[]);
-        assert_eq!(
-            compact(&row),
-            r#"{"expression":"日本","reading":"にほん","score":-5,"flag":true,"nothing":null,"list":[1,null,2.5,"NaN","é"],"nested":{"a.b~c":"AQID","when":1577923200000,"re":{"source":"a+","flags":"7"},"empty":[]},"arr":[1,null,3],"$types":{"list.3":"nan","list":"arrayNonindexKeys","nested.a~1b~0c":"arraybuffer","nested.when":"date","nested.re":"regexp","nested.empty":"arrayNonindexKeys","arr":"arrayNonindexKeys"}}"#
-        );
+        let sample = sample_value();
+        let row = encode_inbound_row(&sample, &[]);
+        let expected = r#"{"expression":"日本","reading":"にほん","score":-5,"flag":true,"nothing":null,"list":[1,null,2.5,"NaN","é"],"nested":{"a.b~c":"AQID","when":1577923200000,"re":{"source":"a+","flags":"7"},"empty":[]},"arr":[1,null,3],"$types":{"list.3":"nan","list":"arrayNonindexKeys","nested.a~1b~0c":"arraybuffer","nested.when":"date","nested.re":"regexp","nested.empty":"arrayNonindexKeys","arr":"arrayNonindexKeys"}}"#;
+        assert_eq!(compact(&row), expected);
+        let mut streamed = Vec::new();
+        let mut path_buf = String::new();
+        let mut types = Vec::new();
+        write_inbound_row(&mut streamed, &sample, &[], &mut path_buf, &mut types).unwrap();
+        assert_eq!(String::from_utf8(streamed).unwrap(), expected);
     }
 
     #[test]
     fn outbound_row_matches_yomitan_format() {
-        let row = encode_outbound_row(&JsValue::Int(42), &sample_value(), &[]);
-        assert_eq!(
-            compact(&row),
-            r#"{"$":[42,{"expression":"日本","reading":"にほん","score":-5,"flag":true,"nothing":null,"list":[1,null,2.5,"NaN","é"],"nested":{"a.b~c":"AQID","when":1577923200000,"re":{"source":"a+","flags":"7"},"empty":[]},"arr":[1,null,3]}],"$types":{"$":{"":"arrayNonindexKeys","1.list.3":"nan","1.list":"arrayNonindexKeys","1.nested.a~1b~0c":"arraybuffer","1.nested.when":"date","1.nested.re":"regexp","1.nested.empty":"arrayNonindexKeys","1.arr":"arrayNonindexKeys"}}}"#
-        );
+        let sample = sample_value();
+        let row = encode_outbound_row(&JsValue::Int(42), &sample, &[]);
+        let expected = r#"{"$":[42,{"expression":"日本","reading":"にほん","score":-5,"flag":true,"nothing":null,"list":[1,null,2.5,"NaN","é"],"nested":{"a.b~c":"AQID","when":1577923200000,"re":{"source":"a+","flags":"7"},"empty":[]},"arr":[1,null,3]}],"$types":{"$":{"":"arrayNonindexKeys","1.list.3":"nan","1.list":"arrayNonindexKeys","1.nested.a~1b~0c":"arraybuffer","1.nested.when":"date","1.nested.re":"regexp","1.nested.empty":"arrayNonindexKeys","1.arr":"arrayNonindexKeys"}}}"#;
+        assert_eq!(compact(&row), expected);
+        let mut streamed = Vec::new();
+        let mut path_buf = String::new();
+        let mut types = Vec::new();
+        write_outbound_row(
+            &mut streamed,
+            &JsValue::Int(42),
+            &sample,
+            &[],
+            &mut path_buf,
+            &mut types,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(streamed).unwrap(), expected);
     }
 
     #[test]
