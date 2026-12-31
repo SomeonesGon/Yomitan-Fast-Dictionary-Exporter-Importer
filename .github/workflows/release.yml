@@ -24,11 +24,11 @@ jobs:
         shell: bash
         run: |
           base="$(date -u +%Y.%m.%d)"
-          version="$base"
-          n=2
+          n=0
+          version="$base.$n"
           while git rev-parse -q --verify "refs/tags/v$version" >/dev/null; do
-            version="$base-$n"
             n=$((n + 1))
+            version="$base.$n"
           done
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"

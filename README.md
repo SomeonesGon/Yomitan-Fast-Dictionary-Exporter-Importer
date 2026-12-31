@@ -136,15 +136,15 @@ It builds the program for Linux, Windows, and macOS, makes the packages, and
 publishes a GitHub Release with them. The version is the UTC date of the
 release, like Yomitan's date versions:
 
-- Version `2026.12.30`, tag `v2026.12.30`.
-- A second release on the same day gets version `2026.12.30-2`, then
-  `2026.12.30-3`, and so on.
+- Version `2026.12.30.0`, tag `v2026.12.30.0`.
+- A second release on the same day gets version `2026.12.30.1`, then
+  `2026.12.30.2`, and so on.
 
 `version` and `tag` are also available as job outputs. To build one version
 locally, set `YOMITAN_EXTRACT_VERSION`:
 
 ```sh
-YOMITAN_EXTRACT_VERSION=2026.12.30 cargo build --release
+YOMITAN_EXTRACT_VERSION=2026.12.30.0 cargo build --release
 ```
 
 The version is compiled into the program and shown by `--version` and by the
