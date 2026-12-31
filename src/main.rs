@@ -2,6 +2,7 @@ mod discover;
 mod export;
 mod gecko;
 mod gui;
+mod import;
 mod util;
 
 use std::env;
@@ -15,6 +16,7 @@ struct Args {
     profile: Option<String>,
     output: String,
     zips: Option<String>,
+    import_json: Option<String>,
     help: bool,
     version: bool,
 }
@@ -25,6 +27,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         profile: None,
         output: DEFAULT_COLLECTION_NAME.to_string(),
         zips: None,
+        import_json: None,
         help: false,
         version: false,
     };
@@ -49,6 +52,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--profile" => parsed.profile = Some(take_value("--profile")?),
             "--output" => parsed.output = take_value("--output")?,
             "--zips" => parsed.zips = Some(take_value("--zips")?),
+            "--import" => parsed.import_json = Some(take_value("--import")?),
             "-h" | "--help" => parsed.help = true,
             "-V" | "--version" => parsed.version = true,
             other => return Err(format!("Unknown argument: {other}\nUse --help for help.")),
@@ -67,6 +71,7 @@ fn print_help() {
          \x20 --profile PATH    Firefox profile folder, storage folder, or path to the IndexedDB .sqlite file\n\
          \x20 --output PATH     Output collection JSON file (default: {DEFAULT_COLLECTION_NAME})\n\
          \x20 --zips DIR        Write one Yomitan dictionary ZIP per dictionary into DIR instead of a collection JSON file\n\
+         \x20 --import FILE     Import a Dexie collection JSON file directly into the browser's Yomitan database (close browser first)\n\
          \x20 -h, --help        Show this help\n\
          \x20 -V, --version     Show the version\n\n\
          With no arguments, the window opens when a display is available."
@@ -112,6 +117,23 @@ fn run() -> Result<(), String> {
 
     let mut log = |line: &str| eprintln!("{line}");
     let sqlite_path = discover::find_database(args.profile.as_deref(), &mut log)?;
+    if let Some(import_file) = &args.import_json {
+        let json_path = util::expanduser(import_file);
+        if !json_path.is_file() {
+            return Err(format!(
+                "Import JSON file not found: {}",
+                json_path.display()
+            ));
+        }
+        log(&format!(
+            "Target Yomitan database: {}",
+            sqlite_path.display()
+        ));
+        log(&format!("Importing collection JSON: {}", json_path.display()));
+        log("Note: close Firefox/Zen Browser before importing.");
+        import::import_collection(&json_path, &sqlite_path, &mut log)?;
+        return Ok(());
+    }
     if let Some(zips) = &args.zips {
         let output_dir = util::expanduser(zips);
         if output_dir.exists() && !output_dir.is_dir() {

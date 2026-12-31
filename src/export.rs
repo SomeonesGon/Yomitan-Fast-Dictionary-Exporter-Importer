@@ -1,7 +1,7 @@
 //! Writes the Yomitan dictionary collection JSON or one ZIP per dictionary.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -1421,30 +1421,27 @@ pub fn export_collection(
 ) -> Result<(), String> {
     let conn = connect_snapshot(sqlite_path)?;
     let stores = store_ids(&conn)?;
-    let mut counts: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT object_store_id, COUNT(*) FROM object_data GROUP BY object_store_id")
-            .map_err(io_msg)?;
-        let mut rows = stmt.query([]).map_err(io_msg)?;
-        while let Some(row) = rows.next().map_err(io_msg)? {
-            let id: i64 = row.get(0).map_err(io_msg)?;
-            let count: i64 = row.get(1).map_err(io_msg)?;
-            counts.insert(id, count);
+    const ROW_COUNT_WIDTH: usize = 20;
+    let mut header = Vec::with_capacity(512);
+    header.extend_from_slice(b"{\"formatName\":\"dexie\",\"formatVersion\":1,\"data\":{");
+    header.extend_from_slice(b"\"databaseName\":\"dict\",");
+    write!(header, "\"databaseVersion\":{DATABASE_VERSION},\"tables\":[").map_err(io_msg)?;
+    let mut row_count_offsets: Vec<u64> = Vec::with_capacity(TABLES.len());
+    for (i, (name, schema, _inbound)) in TABLES.iter().enumerate() {
+        if i > 0 {
+            header.push(b',');
         }
+        header.extend_from_slice(b"{\"name\":");
+        serde_json::to_writer(&mut header, &Value::String((*name).into())).map_err(io_msg)?;
+        header.extend_from_slice(b",\"schema\":");
+        serde_json::to_writer(&mut header, &Value::String((*schema).into())).map_err(io_msg)?;
+        header.extend_from_slice(b",\"rowCount\":");
+        row_count_offsets.push(header.len() as u64);
+        write!(header, "{:>ROW_COUNT_WIDTH$}", 0u64).map_err(io_msg)?;
+        header.push(b'}');
     }
-    let mut table_meta = Vec::new();
-    for (name, schema, _inbound) in TABLES {
-        let store_id = store_id_for(&stores, name);
-        let row_count = store_id
-            .and_then(|id| counts.get(&id).copied())
-            .unwrap_or(0);
-        let mut table = Map::new();
-        table.insert("name".into(), Value::String((*name).into()));
-        table.insert("schema".into(), Value::String((*schema).into()));
-        table.insert("rowCount".into(), Value::Number(Number::from(row_count)));
-        table_meta.push(Value::Object(table));
-    }
+    header.extend_from_slice(b"],\"data\":[");
+    let mut table_counts: Vec<u64> = vec![0; TABLES.len()];
 
     let tmp_path = output_path.with_file_name(format!(
         "{}.partial",
@@ -1458,22 +1455,15 @@ pub fn export_collection(
         let out_state = Mutex::new((BufWriter::with_capacity(4 * 1024 * 1024, file), false));
         {
             let out = &mut out_state.lock().unwrap().0;
-            out.write_all(b"{\"formatName\":\"dexie\",\"formatVersion\":1,\"data\":{")
-                .map_err(io_msg)?;
-            out.write_all(b"\"databaseName\":\"dict\",")
-                .map_err(io_msg)?;
-            write!(out, "\"databaseVersion\":{DATABASE_VERSION},\"tables\":").map_err(io_msg)?;
-            serde_json::to_writer(&mut *out, &Value::Array(table_meta)).map_err(io_msg)?;
-            out.write_all(b",\"data\":[").map_err(io_msg)?;
+            out.write_all(&header).map_err(io_msg)?;
         }
         let decode_workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .clamp(1, 8);
-        const COLLECTION_CHUNK_SIZE: i64 = 4096;
         let mut first_table = true;
         let mut total_done: usize = 0;
-        for (name, _schema, inbound) in TABLES {
+        for (table_idx, (name, _schema, inbound)) in TABLES.iter().enumerate() {
             {
                 let mut guard = out_state.lock().unwrap();
                 let out = &mut guard.0;
@@ -1492,165 +1482,49 @@ pub fn export_collection(
                 guard.1 = false;
             }
             if let Some(store_id) = store_id_for(&stores, name) {
-                let rowid_range: Option<(i64, i64)> = conn
-                    .query_row(
-                        "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM object_data WHERE object_store_id = ?",
-                        [store_id],
-                        |r| {
-                            Ok((
-                                r.get::<_, i64>(0)?,
-                                r.get::<_, Option<i64>>(1)?,
-                                r.get::<_, Option<i64>>(2)?,
-                            ))
-                        },
-                    )
-                    .ok()
-                    .and_then(|(count, min_id, max_id)| match (min_id, max_id) {
-                        (Some(lo), Some(hi))
-                            if count >= COLLECTION_CHUNK_SIZE
-                                && (hi - lo) <= count.saturating_mul(4) =>
-                        {
-                            Some((lo, hi))
-                        }
-                        _ => None,
-                    });
-
-                if let Some((min_rowid, max_rowid)) = rowid_range {
-                    let next_rowid = AtomicI64::new(min_rowid);
-                    let next_rowid_ref = &next_rowid;
+                if decode_workers > 1 {
+                    struct CollectionSlabBatch {
+                        slab: Vec<u8>,
+                        rows: Vec<((usize, usize), Option<(usize, usize)>, (usize, usize))>,
+                    }
+                    const BATCH_ROWS: usize = 1024;
+                    const BATCH_SLAB_LIMIT: usize = 1024 * 1024;
                     let first_err: Mutex<Option<String>> = Mutex::new(None);
                     let first_err_ref = &first_err;
                     let out_ref = &out_state;
                     let need_key = !*inbound;
-                    let (progress_tx, progress_rx) = mpsc::channel::<usize>();
+                    let (tx, rx) = mpsc::sync_channel::<CollectionSlabBatch>(decode_workers * 2);
+                    let rx = Mutex::new(rx);
+                    let rx_ref = &rx;
 
-                    std::thread::scope(|scope| {
+                    let read_res: Result<(), String> = std::thread::scope(|scope| {
                         for _ in 0..decode_workers {
-                            let progress_tx = progress_tx.clone();
                             scope.spawn(move || {
-                                let worker_conn = match connect_snapshot(sqlite_path) {
-                                    Ok(c) => c,
-                                    Err(err) => {
-                                        let mut slot = first_err_ref.lock().unwrap();
-                                        if slot.is_none() {
-                                            *slot = Some(err);
-                                        }
-                                        return;
-                                    }
-                                };
-                                let sql = if need_key {
-                                    "SELECT key, data, file_ids FROM object_data WHERE +object_store_id = ? AND rowid BETWEEN ? AND ?"
-                                } else {
-                                    "SELECT NULL, data, file_ids FROM object_data WHERE +object_store_id = ? AND rowid BETWEEN ? AND ?"
-                                };
-                                let mut stmt = match worker_conn.prepare(sql) {
-                                    Ok(s) => s,
-                                    Err(err) => {
-                                        let mut slot = first_err_ref.lock().unwrap();
-                                        if slot.is_none() {
-                                            *slot = Some(io_msg(err));
-                                        }
-                                        return;
-                                    }
-                                };
                                 let mut batch_buf = Vec::with_capacity(512 * 1024);
                                 let mut scratch = Vec::with_capacity(16 * 1024);
-                                let mut int_key_buf = Vec::new();
-                                let mut int_data_buf = Vec::new();
                                 let mut path_buf = String::with_capacity(128);
                                 let mut types = Vec::with_capacity(16);
                                 loop {
                                     if first_err_ref.lock().unwrap().is_some() {
                                         break;
                                     }
-                                    let start = next_rowid_ref
-                                        .fetch_add(COLLECTION_CHUNK_SIZE, Ordering::Relaxed);
-                                    if start > max_rowid {
+                                    let batch = {
+                                        let guard = rx_ref.lock().unwrap();
+                                        guard.recv()
+                                    };
+                                    let Ok(batch) = batch else {
                                         break;
-                                    }
-                                    let end = (start + COLLECTION_CHUNK_SIZE - 1).min(max_rowid);
-                                    let mut rows = match stmt.query([store_id, start, end]) {
-                                        Ok(r) => r,
-                                        Err(err) => {
-                                            let mut slot = first_err_ref.lock().unwrap();
-                                            if slot.is_none() {
-                                                *slot = Some(io_msg(err));
-                                            }
-                                            return;
-                                        }
                                     };
                                     batch_buf.clear();
                                     let mut chunk_count = 0usize;
-                                    loop {
-                                        let row = match rows.next() {
-                                            Ok(Some(r)) => r,
-                                            Ok(None) => break,
-                                            Err(err) => {
-                                                let mut slot = first_err_ref.lock().unwrap();
-                                                if slot.is_none() {
-                                                    *slot = Some(io_msg(err));
-                                                }
-                                                return;
-                                            }
-                                        };
-                                        let raw_key: &[u8] = if need_key {
-                                            match row.get_ref(0) {
-                                                Ok(ValueRef::Blob(b) | ValueRef::Text(b)) => b,
-                                                Ok(ValueRef::Integer(i)) => {
-                                                    int_key_buf.clear();
-                                                    use std::io::Write as _;
-                                                    let _ = write!(int_key_buf, "{i}");
-                                                    &int_key_buf
-                                                }
-                                                Ok(_) => &[],
-                                                Err(err) => {
-                                                    let mut slot = first_err_ref.lock().unwrap();
-                                                    if slot.is_none() {
-                                                        *slot = Some(io_msg(err));
-                                                    }
-                                                    return;
-                                                }
-                                            }
-                                        } else {
-                                            &[]
-                                        };
-                                        let raw_data: Option<&[u8]> = match row.get_ref(1) {
-                                            Ok(ValueRef::Blob(b) | ValueRef::Text(b)) => Some(b),
-                                            Ok(ValueRef::Integer(i)) => {
-                                                int_data_buf.clear();
-                                                use std::io::Write as _;
-                                                let _ = write!(int_data_buf, "{i}");
-                                                Some(&int_data_buf)
-                                            }
-                                            Ok(_) => None,
-                                            Err(err) => {
-                                                let mut slot = first_err_ref.lock().unwrap();
-                                                if slot.is_none() {
-                                                    *slot = Some(io_msg(err));
-                                                }
-                                                return;
-                                            }
-                                        };
-                                        let file_ids_owned: String;
-                                        let file_ids: &str = match row.get_ref(2) {
-                                            Ok(ValueRef::Null) => "",
-                                            Ok(ValueRef::Text(b) | ValueRef::Blob(b))
-                                                if b.is_empty() =>
-                                            {
-                                                ""
-                                            }
-                                            Ok(other) => {
-                                                file_ids_owned = text_from_ref(other);
-                                                &file_ids_owned
-                                            }
-                                            Err(err) => {
-                                                let mut slot = first_err_ref.lock().unwrap();
-                                                if slot.is_none() {
-                                                    *slot = Some(io_msg(err));
-                                                }
-                                                return;
-                                            }
-                                        };
+                                    for ((k_start, k_end), data_range, (f_start, f_end)) in
+                                        batch.rows
+                                    {
+                                        let raw_key = &batch.slab[k_start..k_end];
+                                        let raw_data = data_range.map(|(s, e)| &batch.slab[s..e]);
+                                        let file_ids =
+                                            std::str::from_utf8(&batch.slab[f_start..f_end])
+                                                .unwrap_or("");
                                         let (key, value, blobs) = decode_row_with_scratch(
                                             raw_key,
                                             raw_data,
@@ -1708,18 +1582,88 @@ pub fn export_collection(
                                             return;
                                         }
                                         guard.1 = true;
-                                        let _ = progress_tx.send(chunk_count);
                                     }
                                 }
                             });
                         }
-                        drop(progress_tx);
-                        for count in progress_rx {
-                            for _ in 0..count {
-                                print_count(log, &mut total_done);
+
+                        let sql = if need_key {
+                            "SELECT key, data, file_ids FROM object_data WHERE object_store_id = ?"
+                        } else {
+                            "SELECT NULL, data, file_ids FROM object_data WHERE object_store_id = ?"
+                        };
+                        let mut stmt = conn.prepare(sql).map_err(io_msg)?;
+                        let mut rows = stmt.query([store_id]).map_err(io_msg)?;
+                        let mut slab = Vec::with_capacity(256 * 1024);
+                        let mut batch_rows = Vec::with_capacity(BATCH_ROWS);
+                        while let Some(row) = rows.next().map_err(io_msg)? {
+                            let k_start = slab.len();
+                            if need_key {
+                                match row.get_ref(0).map_err(io_msg)? {
+                                    ValueRef::Blob(b) | ValueRef::Text(b) => {
+                                        slab.extend_from_slice(b);
+                                    }
+                                    ValueRef::Integer(i) => {
+                                        use std::io::Write as _;
+                                        let _ = write!(slab, "{i}");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let k_end = slab.len();
+                            let data_range = match row.get_ref(1).map_err(io_msg)? {
+                                ValueRef::Blob(b) | ValueRef::Text(b) => {
+                                    let s = slab.len();
+                                    slab.extend_from_slice(b);
+                                    Some((s, slab.len()))
+                                }
+                                ValueRef::Integer(i) => {
+                                    let s = slab.len();
+                                    use std::io::Write as _;
+                                    let _ = write!(slab, "{i}");
+                                    Some((s, slab.len()))
+                                }
+                                _ => None,
+                            };
+                            let f_start = slab.len();
+                            match row.get_ref(2).map_err(io_msg)? {
+                                ValueRef::Null => {}
+                                ValueRef::Text(b) | ValueRef::Blob(b) if b.is_empty() => {}
+                                other => {
+                                    let s = text_from_ref(other);
+                                    slab.extend_from_slice(s.as_bytes());
+                                }
+                            }
+                            let f_end = slab.len();
+                            batch_rows.push(((k_start, k_end), data_range, (f_start, f_end)));
+                            table_counts[table_idx] += 1;
+                            print_count(log, &mut total_done);
+                            if batch_rows.len() >= BATCH_ROWS || slab.len() >= BATCH_SLAB_LIMIT {
+                                let full = CollectionSlabBatch {
+                                    slab: std::mem::replace(
+                                        &mut slab,
+                                        Vec::with_capacity(256 * 1024),
+                                    ),
+                                    rows: std::mem::replace(
+                                        &mut batch_rows,
+                                        Vec::with_capacity(BATCH_ROWS),
+                                    ),
+                                };
+                                if tx.send(full).is_err() {
+                                    break;
+                                }
                             }
                         }
+                        if !batch_rows.is_empty() {
+                            let _ = tx.send(CollectionSlabBatch {
+                                slab,
+                                rows: batch_rows,
+                            });
+                        }
+                        drop(tx);
+                        Ok(())
                     });
+                    read_res?;
                     if let Some(err) = first_err.into_inner().unwrap() {
                         return Err(err);
                     }
@@ -1753,6 +1697,7 @@ pub fn export_collection(
                                 .map_err(io_msg)?;
                             }
                             *has_written = true;
+                            table_counts[table_idx] += 1;
                             print_count(log, &mut total_done);
                             Ok(())
                         },
@@ -1765,6 +1710,12 @@ pub fn export_collection(
             let out = &mut out_state.lock().unwrap().0;
             out.write_all(b"]}}\n").map_err(io_msg)?;
             out.flush().map_err(io_msg)?;
+            let file = out.get_mut();
+            for (offset, count) in row_count_offsets.iter().zip(table_counts.iter()) {
+                file.seek(SeekFrom::Start(*offset)).map_err(io_msg)?;
+                write!(file, "{count:>ROW_COUNT_WIDTH$}").map_err(io_msg)?;
+            }
+            file.flush().map_err(io_msg)?;
         }
         replace_file(&tmp_path, output_path).map_err(io_msg)?;
         Ok(())

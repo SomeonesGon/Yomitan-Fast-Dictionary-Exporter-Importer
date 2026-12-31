@@ -10,14 +10,70 @@ use rfd::MessageDialog;
 
 use crate::discover;
 use crate::export;
+use crate::import;
 use crate::util;
 
 const DEFAULT_COLLECTION_NAME: &str = "yomitan-dictionaries-extracted.json";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    ExportZips,
+    ExportJson,
+    ImportJson,
+}
+
+fn format_size(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn db_label(path: &std::path::Path) -> String {
+    let size = std::fs::metadata(path)
+        .map(|m| format_size(m.len()))
+        .unwrap_or_else(|_| "?".into());
+    let parts: Vec<&str> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if let Some(storage_idx) = parts.iter().position(|&p| p == "storage") {
+        let profile = if storage_idx >= 1 {
+            parts[storage_idx - 1]
+        } else {
+            ""
+        };
+        let browser = if storage_idx >= 2 {
+            parts[storage_idx - 2]
+        } else {
+            ""
+        };
+        let ctx = parts
+            .iter()
+            .find(|p| p.starts_with("moz-extension+++"))
+            .and_then(|p| p.split_once("userContextId="))
+            .map(|(_, id)| format!(" [container {id}]"))
+            .unwrap_or_default();
+        if !profile.is_empty() {
+            return format!("{browser} / {profile}{ctx} ({size})");
+        }
+    }
+    format!("{} ({size})", path.display())
+}
+
 enum Msg {
     Log(String),
     DbDone {
-        path: Option<PathBuf>,
+        paths: Vec<PathBuf>,
         error: Option<String>,
     },
     JobDone {
@@ -35,10 +91,11 @@ enum Status {
 struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    db_path: Option<PathBuf>,
+    db_paths: Vec<PathBuf>,
+    selected_db: usize,
     busy: bool,
     searching: bool,
-    mode_zips: bool,
+    mode: Mode,
     output: String,
     log: String,
     status: Status,
@@ -59,10 +116,11 @@ impl App {
         Self {
             tx,
             rx,
-            db_path: None,
+            db_paths: Vec::new(),
+            selected_db: 0,
             busy: false,
             searching: false,
-            mode_zips: true,
+            mode: Mode::ExportZips,
             output: default_zips.clone(),
             log: String::new(),
             status: Status::Searching,
@@ -72,12 +130,17 @@ impl App {
         }
     }
 
+    fn current_db(&self) -> Option<&PathBuf> {
+        self.db_paths.get(self.selected_db)
+    }
+
     fn send_log(&self, text: &str) {
         let _ = self.tx.send(Msg::Log(text.to_string()));
     }
 
     fn start_search(&mut self, profile: Option<String>) {
-        self.db_path = None;
+        self.db_paths.clear();
+        self.selected_db = 0;
         self.searching = true;
         self.status = Status::Searching;
         let tx = self.tx.clone();
@@ -86,16 +149,13 @@ impl App {
             let mut logger = |line: &str| {
                 let _ = log_tx.send(Msg::Log(format!("{line}\n")));
             };
-            match discover::find_database(profile.as_deref(), &mut logger) {
-                Ok(path) => {
-                    let _ = tx.send(Msg::DbDone {
-                        path: Some(path),
-                        error: None,
-                    });
+            match discover::find_all_databases(profile.as_deref(), &mut logger) {
+                Ok(paths) => {
+                    let _ = tx.send(Msg::DbDone { paths, error: None });
                 }
                 Err(error) => {
                     let _ = tx.send(Msg::DbDone {
-                        path: None,
+                        paths: Vec::new(),
                         error: Some(error),
                     });
                 }
@@ -125,28 +185,41 @@ impl App {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(discover::output_home);
-        if self.mode_zips {
-            if let Some(chosen) = rfd::FileDialog::new()
-                .set_title("Choose output folder")
-                .set_directory(&folder)
-                .pick_folder()
-            {
-                self.output = chosen.display().to_string();
+        match self.mode {
+            Mode::ExportZips => {
+                if let Some(chosen) = rfd::FileDialog::new()
+                    .set_title("Choose output folder")
+                    .set_directory(&folder)
+                    .pick_folder()
+                {
+                    self.output = chosen.display().to_string();
+                }
             }
-        } else {
-            let file_name = current
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| DEFAULT_COLLECTION_NAME.to_string());
-            if let Some(chosen) = rfd::FileDialog::new()
-                .set_title("Save collection file")
-                .set_directory(&folder)
-                .set_file_name(&file_name)
-                .add_filter("JSON file", &["json"])
-                .save_file()
-            {
-                self.output = chosen.display().to_string();
+            Mode::ExportJson => {
+                let file_name = current
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| DEFAULT_COLLECTION_NAME.to_string());
+                if let Some(chosen) = rfd::FileDialog::new()
+                    .set_title("Save collection file")
+                    .set_directory(&folder)
+                    .set_file_name(&file_name)
+                    .add_filter("JSON file", &["json"])
+                    .save_file()
+                {
+                    self.output = chosen.display().to_string();
+                }
+            }
+            Mode::ImportJson => {
+                if let Some(chosen) = rfd::FileDialog::new()
+                    .set_title("Choose collection JSON to import")
+                    .set_directory(&folder)
+                    .add_filter("JSON file", &["json"])
+                    .pick_file()
+                {
+                    self.output = chosen.display().to_string();
+                }
             }
         }
     }
@@ -155,7 +228,7 @@ impl App {
         if self.busy || self.searching {
             return;
         }
-        let Some(db_path) = self.db_path.clone() else {
+        let Some(db_path) = self.current_db().cloned() else {
             MessageDialog::new()
                 .set_title("Yomitan not found")
                 .set_description("Choose your Firefox or Zen profile folder first.")
@@ -166,54 +239,79 @@ impl App {
         let raw_output = self.output.trim().to_string();
         if raw_output.is_empty() {
             MessageDialog::new()
-                .set_title("No output")
-                .set_description("Choose where to save the output.")
+                .set_title("No path")
+                .set_description(if self.mode == Mode::ImportJson {
+                    "Choose the collection JSON file to import."
+                } else {
+                    "Choose where to save the output."
+                })
                 .set_level(rfd::MessageLevel::Warning)
                 .show();
             return;
         }
         let output = util::expanduser(&raw_output);
-        let mode_zips = self.mode_zips;
-        if mode_zips && output.exists() && !output.is_dir() {
-            MessageDialog::new()
-                .set_title("Bad output")
-                .set_description(format!("This is not a folder:\n{}", output.display()))
-                .set_level(rfd::MessageLevel::Error)
-                .show();
-            return;
-        }
-        if !mode_zips && output.is_dir() {
-            MessageDialog::new()
-                .set_title("Bad output")
-                .set_description(format!(
-                    "This is a folder, not a file:\n{}",
-                    output.display()
-                ))
-                .set_level(rfd::MessageLevel::Error)
-                .show();
-            return;
+        let mode = self.mode;
+        match mode {
+            Mode::ExportZips if output.exists() && !output.is_dir() => {
+                MessageDialog::new()
+                    .set_title("Bad output")
+                    .set_description(format!("This is not a folder:\n{}", output.display()))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                return;
+            }
+            Mode::ExportJson if output.is_dir() => {
+                MessageDialog::new()
+                    .set_title("Bad output")
+                    .set_description(format!(
+                        "This is a folder, not a file:\n{}",
+                        output.display()
+                    ))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                return;
+            }
+            Mode::ImportJson if !output.is_file() => {
+                MessageDialog::new()
+                    .set_title("File not found")
+                    .set_description(format!("JSON file not found:\n{}", output.display()))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                return;
+            }
+            _ => {}
         }
         self.busy = true;
-        self.send_log("\nStarting export...\n");
+        self.send_log(if mode == Mode::ImportJson {
+            "\nStarting import...\n"
+        } else {
+            "\nStarting export...\n"
+        });
         let tx = self.tx.clone();
         thread::spawn(move || {
             let log_tx = tx.clone();
             let mut logger = |line: &str| {
                 let _ = log_tx.send(Msg::Log(format!("{line}\n")));
             };
-            let result = if mode_zips {
-                export::export_zips(&db_path, &output, &mut logger)
-            } else {
-                if let Some(parent) = output.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+            let result = match mode {
+                Mode::ExportZips => export::export_zips(&db_path, &output, &mut logger),
+                Mode::ExportJson => {
+                    if let Some(parent) = output.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    export::export_collection(&db_path, &output, &mut logger)
                 }
-                export::export_collection(&db_path, &output, &mut logger)
+                Mode::ImportJson => import::import_collection(&output, &db_path, &mut logger),
             };
             match result {
                 Ok(()) => {
                     let _ = tx.send(Msg::JobDone {
                         ok: true,
-                        message: output.display().to_string(),
+                        message: if mode == Mode::ImportJson {
+                            db_path.display().to_string()
+                        } else {
+                            output.display().to_string()
+                        },
                     });
                 }
                 Err(err) => {
@@ -230,14 +328,22 @@ impl App {
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 Msg::Log(text) => self.log.push_str(&text),
-                Msg::DbDone { path, error } => {
+                Msg::DbDone { paths, error } => {
                     self.searching = false;
-                    if let Some(path) = path {
-                        self.db_path = Some(path.clone());
-                        self.status = Status::Found;
+                    if !paths.is_empty() {
+                        let count = paths.len();
                         self.log
-                            .push_str(&format!("Found Yomitan database: {}\n", path.display()));
+                            .push_str(&format!("Found {count} Yomitan database(s):\n"));
+                        for p in &paths {
+                            self.log
+                                .push_str(&format!("  {} — {}\n", db_label(p), p.display()));
+                        }
+                        self.db_paths = paths;
+                        self.selected_db = 0;
+                        self.status = Status::Found;
                     } else {
+                        self.db_paths.clear();
+                        self.selected_db = 0;
                         self.status = Status::NotFound;
                         if let Some(error) = error {
                             self.log.push_str(error.trim_end());
@@ -247,18 +353,31 @@ impl App {
                 }
                 Msg::JobDone { ok, message } => {
                     self.busy = false;
+                    let is_import = self.mode == Mode::ImportJson;
                     if ok {
                         self.log
-                            .push_str(&format!("Finished. Saved to: {message}\n"));
+                            .push_str(&format!("Finished: {message}\n"));
                         MessageDialog::new()
-                            .set_title("Export finished")
-                            .set_description(format!("Dictionary export finished.\n\n{message}"))
+                            .set_title(if is_import {
+                                "Import finished"
+                            } else {
+                                "Export finished"
+                            })
+                            .set_description(if is_import {
+                                format!("Dictionary import finished.\n\n{message}")
+                            } else {
+                                format!("Dictionary export finished.\n\n{message}")
+                            })
                             .set_level(rfd::MessageLevel::Info)
                             .show();
                     } else {
                         self.log.push_str(&format!("Error: {message}\n"));
                         MessageDialog::new()
-                            .set_title("Export failed")
+                            .set_title(if is_import {
+                                "Import failed"
+                            } else {
+                                "Export failed"
+                            })
                             .set_description(message)
                             .set_level(rfd::MessageLevel::Error)
                             .show();
@@ -286,19 +405,33 @@ impl eframe::App for App {
                     ui.label("Searching for Yomitan...");
                 }
                 Status::Found => {
-                    let text = format!(
-                        "Found: {}",
-                        self.db_path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default()
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(text).color(egui::Color32::from_rgb(60, 160, 60)),
-                        )
-                        .wrap(),
-                    );
+                    let selected_label = self
+                        .current_db()
+                        .map(|p| db_label(p))
+                        .unwrap_or_default();
+                    if self.db_paths.len() > 1 {
+                        ui.add_enabled_ui(!self.busy && !self.searching, |ui| {
+                            egui::ComboBox::from_id_salt("yomitan_db_selector")
+                                .width((ui.available_width() - 8.0).max(200.0))
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    for (i, p) in self.db_paths.iter().enumerate() {
+                                        let label = db_label(p);
+                                        ui.selectable_value(&mut self.selected_db, i, label)
+                                            .on_hover_text(p.display().to_string());
+                                    }
+                                });
+                        });
+                    }
+                    if let Some(p) = self.current_db() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("Selected: {}", p.display()))
+                                    .color(egui::Color32::from_rgb(60, 160, 60)),
+                            )
+                            .wrap(),
+                        );
+                    }
                 }
                 Status::NotFound => {
                     ui.add(
@@ -333,26 +466,38 @@ impl eframe::App for App {
             });
 
             ui.add_space(12.0);
-            ui.label("What to write:");
-            let mode_before = self.mode_zips;
+            ui.label("Action:");
+            let mode_before = self.mode;
             ui.radio_value(
-                &mut self.mode_zips,
-                true,
-                "One ZIP per dictionary (restore one by one)",
+                &mut self.mode,
+                Mode::ExportZips,
+                "Export: one ZIP per dictionary (restore one by one)",
             );
-            ui.radio_value(&mut self.mode_zips, false, "One collection JSON file");
-            if self.mode_zips != mode_before
+            ui.radio_value(
+                &mut self.mode,
+                Mode::ExportJson,
+                "Export: one collection JSON file",
+            );
+            ui.radio_value(
+                &mut self.mode,
+                Mode::ImportJson,
+                "Import: collection JSON into database (close browser first)",
+            );
+            if self.mode != mode_before
                 && (self.output == self.default_collection || self.output == self.default_zips)
             {
-                self.output = if self.mode_zips {
-                    self.default_zips.clone()
-                } else {
-                    self.default_collection.clone()
+                self.output = match self.mode {
+                    Mode::ExportZips => self.default_zips.clone(),
+                    Mode::ExportJson | Mode::ImportJson => self.default_collection.clone(),
                 };
             }
 
             ui.add_space(10.0);
-            ui.label("Save to:");
+            ui.label(if self.mode == Mode::ImportJson {
+                "Collection JSON to import:"
+            } else {
+                "Save to:"
+            });
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 90.0).max(120.0);
                 ui.add_enabled(
@@ -368,11 +513,16 @@ impl eframe::App for App {
             });
 
             ui.add_space(12.0);
-            let can_start = self.db_path.is_some() && !self.busy && !self.searching;
+            let can_start = self.current_db().is_some() && !self.busy && !self.searching;
+            let btn_label = if self.mode == Mode::ImportJson {
+                "Start import"
+            } else {
+                "Start export"
+            };
             if ui
                 .add_enabled(
                     can_start,
-                    egui::Button::new("Start export").min_size(egui::vec2(ui.available_width(), 28.0)),
+                    egui::Button::new(btn_label).min_size(egui::vec2(ui.available_width(), 28.0)),
                 )
                 .clicked()
             {
@@ -380,9 +530,11 @@ impl eframe::App for App {
             }
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(
-                    "You can keep Firefox or Zen open. The tool uses little memory.",
-                )
+                egui::RichText::new(if self.mode == Mode::ImportJson {
+                    "Close Firefox or Zen Browser before importing. Uses little memory."
+                } else {
+                    "You can keep Firefox or Zen open. The tool uses little memory."
+                })
                 .weak(),
             );
             ui.add_space(6.0);

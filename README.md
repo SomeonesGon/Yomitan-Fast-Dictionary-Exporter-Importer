@@ -1,14 +1,16 @@
 # yomitan-extract
 
-Export your Yomitan dictionaries from your browser without high memory use.
+Export and import your Yomitan dictionaries directly from Firefox-based browser profiles without high memory use.
 
-Yomitan's **Export Dictionary Collection** builds the whole export in memory.
-With many or large dictionaries this can run out of RAM. This tool reads
-Yomitan's dictionary database directly from the browser profile files and
-writes the data one row at a time. It can write:
+Yomitan's **Export Dictionary Collection** and **Import Dictionary Collection**
+build and process the whole collection in memory. With many or large
+dictionaries this can run out of RAM. This tool reads and writes Yomitan's
+IndexedDB SQLite database directly from the browser profile files, streaming
+one row at a time. It can:
 
-- one importable Yomitan dictionary ZIP per dictionary, or
-- one collection JSON file, in the same format as Yomitan's own export.
+- **Export** one importable Yomitan dictionary ZIP per dictionary,
+- **Export** one Dexie collection JSON file (in the same format as Yomitan's own export), or
+- **Import** a collection JSON file directly into a Firefox-based browser's Yomitan database.
 
 It is a small native program, written in Rust. It has a window interface, so
 you can just double-click it.
@@ -33,7 +35,7 @@ Unpack the file. On Linux and macOS, run the program:
 On Windows, double-click `yomitan-extract.exe`.
 
 The program needs no Python install and no arguments. You can keep your
-browser open.
+browser open while exporting; close the target browser before importing.
 
 ## Use the window
 
@@ -41,10 +43,14 @@ A window opens and finds Yomitan by itself. In the window:
 
 - It shows the Yomitan database it found. Use **Search again** or **Choose
   browser profile folder...** to search again or pick another profile.
-- Choose **One ZIP per dictionary** (default) or **One collection JSON file**.
-- Choose where to save the output. The default is `~/yomitan-zips` for ZIPs or
-  `~/yomitan-dictionaries-extracted.json` for the collection file.
-- Click **Start export**. The window shows the progress and the result.
+- Choose a mode:
+  - **Export: one ZIP per dictionary (restore one by one)** (default)
+  - **Export: one collection JSON file**
+  - **Import: collection JSON into database (close browser first)**
+- Choose the output or input file/folder. The default is `~/yomitan-zips` for
+  ZIPs or `~/yomitan-dictionaries-extracted.json` for the collection JSON file.
+- Click **Start export** or **Start import**. The window shows the progress and
+  the result.
 
 The program finds Yomitan by itself. It looks in the profile folders of
 Firefox-based browsers on Linux, macOS, and Windows: Firefox, Zen Browser,
@@ -66,17 +72,20 @@ better.
 
 ## Command line
 
-Give `--profile`, `--output`, or `--zips` to skip the window:
+Give `--profile`, `--output`, `--zips`, or `--import` to skip the window:
 
 ```sh
 yomitan-extract --zips yomitan-zips
 yomitan-extract --output yomitan-dictionaries-extracted.json
 yomitan-extract --profile ~/.mozilla/firefox/xxxxx.default-release --zips yomitan-zips
+yomitan-extract --profile ~/.mozilla/firefox/xxxxx.default-release --import yomitan-dictionaries-extracted.json
 ```
 
 - `--zips DIR` writes one `<dictionary title>.zip` per dictionary into `DIR`.
 - `--output FILE` writes one collection JSON file (default:
   `yomitan-dictionaries-extracted.json`).
+- `--import FILE` imports a Dexie collection JSON file directly into the
+  browser's Yomitan database (close the target browser first).
 - `--profile PATH` uses a browser profile folder, a `storage` folder, or the
   IndexedDB `.sqlite` file directly.
 - `--gui` opens the window explicitly.
@@ -86,28 +95,46 @@ With no arguments, the window opens when a display is available.
 
 ## Restore or move the dictionaries
 
-Import the written JSON file in Yomitan with **Settings > Backup > Import
-Dictionary Collection** (or drag it into the dictionary list). It uses the same
-format as Yomitan's own export.
+### Fast direct import (recommended for large collections)
 
-With `--zips`, import each ZIP in Yomitan with **Settings > Dictionaries >
-Import** (or drag it into the dictionary list), for example dictionary by
-dictionary. Each ZIP contains `index.json`, the term/kanji/tag banks,
-`styles.css`, and images. The tool uses a temporary folder next to the output
-folder while it builds the ZIPs, and removes it when finished.
+1. Install Yomitan in the target Firefox-based browser and open it at least
+   once so it creates its empty IndexedDB database, then **close the browser**.
+2. Run `yomitan-extract --import <file>.json` (using `--profile` if you have
+   multiple profiles), or use the **Import: collection JSON into database**
+   mode in the window.
+3. Reopen the browser. This replaces the target Yomitan dictionary database
+   with the contents of the collection JSON file.
+
+### Importing through Yomitan's UI
+
+- **Collection JSON:** Import in Yomitan with **Settings > Backup > Import
+  Dictionary Collection** (or drag it into the dictionary list). It uses the
+  same format as Yomitan's own export.
+- **Individual ZIPs (`--zips`):** Import each ZIP in Yomitan with
+  **Settings > Dictionaries > Import** (or drag it into the dictionary list),
+  for example dictionary by dictionary. Each ZIP contains `index.json`, the
+  term/kanji/tag banks, `styles.css`, and images. The tool uses a temporary
+  folder next to the output folder while it builds the ZIPs, and removes it
+  when finished.
 
 ## Notes
 
-- The tool writes a `.partial` file first and renames it when finished. If it
-  stops, the old output file is not touched. The same applies to each ZIP file.
-- Memory use stays low because each row is decoded, written, and released
-  before the next row.
-- The browser can stay open. The tool reads one fixed copy of the database as
-  it was when the export started. If the browser changes the data during the
-  export, the output has the data from the start. If the database is busy, try
-  again.
-- The tool reads 32-bit numbers as signed values, as Firefox stores them. So a
-  negative value such as a score of `-1` stays `-1`.
+- **Safe atomic writes:**
+  - Exports write a `.partial` file first and rename it when finished. If
+    stopped, the old output file is not touched. The same applies to each ZIP.
+  - Imports write into a temporary `.importing` SQLite database, rebuild
+    indexes and triggers, and replace the target `.sqlite` file only on success
+    (leaving the original untouched on error).
+- **Low memory use:** Rows are streamed and decoded/encoded in bounded batches
+  instead of loading the entire collection into RAM.
+- **Browser lock rules:**
+  - **Exporting** can run while the browser is open; it reads a consistent
+    snapshot of the database. If the database is busy, try again.
+  - **Importing** requires the target browser to be **closed** so it can safely
+    replace the IndexedDB SQLite file.
+- **Data fidelity:** The tool reads and writes 32-bit signed integers and
+  Gecko IndexedDB keys (including trimming trailing `0x00` bytes) to match
+  Firefox's native encoding.
 
 ## Build from source
 

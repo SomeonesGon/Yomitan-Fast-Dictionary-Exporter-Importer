@@ -778,8 +778,8 @@ pub fn default_profile_dirs(log: Logger) -> Vec<PathBuf> {
     result
 }
 
-/// Find the Yomitan database. When several exist, use the newest one.
-pub fn find_database(profile: Option<&str>, log: Logger) -> Result<PathBuf, String> {
+/// Find all Yomitan databases, sorted with the most recently modified first.
+pub fn find_all_databases(profile: Option<&str>, log: Logger) -> Result<Vec<PathBuf>, String> {
     let mut found: Vec<PathBuf> = Vec::new();
     if let Some(profile) = profile {
         let path = util::expanduser(profile);
@@ -818,6 +818,23 @@ pub fn find_database(profile: Option<&str>, log: Logger) -> Result<PathBuf, Stri
         );
     }
     if found.len() > 1 {
+        found.sort_by(|a, b| {
+            let ta = fs::metadata(a)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let tb = fs::metadata(b)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            tb.cmp(&ta)
+        });
+    }
+    Ok(found)
+}
+
+/// Find the Yomitan database. When several exist, use the newest one.
+pub fn find_database(profile: Option<&str>, log: Logger) -> Result<PathBuf, String> {
+    let mut found = find_all_databases(profile, log)?;
+    if found.len() > 1 {
         if profile.is_some() {
             let lines = found
                 .iter()
@@ -828,16 +845,6 @@ pub fn find_database(profile: Option<&str>, log: Logger) -> Result<PathBuf, Stri
                 "Found more than one Yomitan dictionary database. Choose one:\n{lines}\nPass the profile folder with --profile."
             ));
         }
-        // Several profiles have Yomitan: use the most recently changed one.
-        found.sort_by(|a, b| {
-            let ta = fs::metadata(a)
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            let tb = fs::metadata(b)
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            tb.cmp(&ta)
-        });
         let lines = found
             .iter()
             .map(|p| format!("  {}", p.display()))
