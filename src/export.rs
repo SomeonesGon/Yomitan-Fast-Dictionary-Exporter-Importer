@@ -1359,6 +1359,7 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
         value: &JsValue,
         blobs: &[JsValue],
         dict_index: &std::collections::HashMap<String, usize>,
+        local_unknown: &mut std::collections::HashSet<String>,
         new_unknown: &Mutex<Vec<String>>,
         local_bufs: &mut [(Vec<u8>, usize)],
         write_fn: WriteBankFn,
@@ -1370,7 +1371,9 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
             match dict_index.get(title) {
                 Some(&idx) => idx,
                 None => {
-                    new_unknown.lock().unwrap().push(title.to_string());
+                    if local_unknown.insert(title.to_string()) {
+                        new_unknown.lock().unwrap().push(title.to_string());
+                    }
                     return Ok(());
                 }
             }
@@ -1379,7 +1382,9 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
             match dict_index.get(&title) {
                 Some(&idx) => idx,
                 None => {
-                    new_unknown.lock().unwrap().push(title);
+                    if local_unknown.insert(title.clone()) {
+                        new_unknown.lock().unwrap().push(title);
+                    }
                     return Ok(());
                 }
             }
@@ -1440,18 +1445,28 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
         let new_unknown_ref = &new_unknown;
         let first_err_ref = &first_err;
 
-        // Probe rowid range: when available and large, each worker opens its own
-        // read-only SQLite connection and reads disjoint rowid chunks with zero
+        // Probe rowid range: when available, large, and reasonably dense, each worker opens
+        // its own read-only SQLite connection and reads disjoint rowid chunks with zero
         // cross-thread row copying.
         let rowid_range: Option<(i64, i64)> = conn
             .query_row(
-                "SELECT MIN(rowid), MAX(rowid) FROM object_data WHERE object_store_id = ?",
+                "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM object_data WHERE object_store_id = ?",
                 [store_id],
-                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                },
             )
             .ok()
-            .and_then(|(min_id, max_id)| match (min_id, max_id) {
-                (Some(lo), Some(hi)) if hi - lo >= ROWID_CHUNK_SIZE => Some((lo, hi)),
+            .and_then(|(count, min_id, max_id)| match (min_id, max_id) {
+                (Some(lo), Some(hi))
+                    if count >= ROWID_CHUNK_SIZE && (hi - lo) <= count.saturating_mul(4) =>
+                {
+                    Some((lo, hi))
+                }
                 _ => None,
             });
 
@@ -1490,6 +1505,8 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
                             .collect();
                         let mut scratch = Vec::with_capacity(16 * 1024);
                         let mut int_data_buf = Vec::new();
+                        let mut local_unknown: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         loop {
                             if first_err_ref.lock().unwrap().is_some() {
                                 break;
@@ -1567,6 +1584,7 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
                                     &value,
                                     &blobs,
                                     dict_index_ref,
+                                    &mut local_unknown,
                                     new_unknown_ref,
                                     &mut local_bufs,
                                     write_fn,
@@ -1614,6 +1632,8 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
                             .map(|_| (Vec::with_capacity(64 * 1024), 0))
                             .collect();
                         let mut scratch = Vec::with_capacity(16 * 1024);
+                        let mut local_unknown: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         loop {
                             if first_err_ref.lock().unwrap().is_some() {
                                 break;
@@ -1642,6 +1662,7 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
                                     &value,
                                     &blobs,
                                     dict_index_ref,
+                                    &mut local_unknown,
                                     new_unknown_ref,
                                     &mut local_bufs,
                                     write_fn,
@@ -1740,58 +1761,171 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
         finish_banks(&mut writers)?;
     }
 
-    // Media files go under their original dictionary paths.
+    // Media files go under their original dictionary paths (written in parallel).
     if let Some(media_store_id) = store_id_for(&stores, "media") {
-        let mut created_dirs: std::collections::HashSet<PathBuf> =
-            std::collections::HashSet::new();
-        for_each_row(
-            &conn,
-            media_store_id,
-            sqlite_path,
-            false,
-            false,
-            |_key, value, blobs| {
-                if !matches!(value, JsValue::Object(_)) {
-                    return Ok(());
-                }
-                let dict_idx = if let Some(title) = borrow_string_field(&value, "dictionary") {
-                    let Some(&idx) = dict_index_by_title.get(title) else {
-                        return Ok(());
-                    };
-                    idx
-                } else {
-                    let title = string_field(&value, "dictionary");
-                    let Some(&idx) = dict_index_by_title.get(&title) else {
-                        return Ok(());
-                    };
-                    idx
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let skipped_media: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let (tx, rx) = mpsc::sync_channel::<RawSlabBatch>(decode_workers * 2);
+        let rx = Mutex::new(rx);
+
+        let dict_index_ref = &dict_index_by_title;
+        let dict_dirs_ref = &dict_dirs;
+        let dict_titles_ref = &dict_titles;
+        let first_err_ref = &first_err;
+        let skipped_media_ref = &skipped_media;
+        let rx_ref = &rx;
+
+        let read_res: Result<(), String> = std::thread::scope(|scope| {
+            for _ in 0..decode_workers {
+                scope.spawn(move || {
+                    let mut scratch = Vec::with_capacity(16 * 1024);
+                    loop {
+                        if first_err_ref.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let batch = {
+                            let guard = rx_ref.lock().unwrap();
+                            guard.recv()
+                        };
+                        let Ok(batch) = batch else {
+                            break;
+                        };
+                        for (data_range, fid_start, fid_end) in batch.rows {
+                            let raw_data = data_range.map(|(s, e)| &batch.slab[s..e]);
+                            let file_ids =
+                                std::str::from_utf8(&batch.slab[fid_start..fid_end]).unwrap_or("");
+                            let (_key, value, blobs) = decode_row_with_scratch(
+                                &[],
+                                raw_data,
+                                file_ids,
+                                sqlite_path,
+                                false,
+                                &mut scratch,
+                            );
+                            if !matches!(value, JsValue::Object(_)) {
+                                continue;
+                            }
+                            let dict_idx =
+                                if let Some(title) = borrow_string_field(&value, "dictionary") {
+                                    let Some(&idx) = dict_index_ref.get(title) else {
+                                        continue;
+                                    };
+                                    idx
+                                } else {
+                                    let title = string_field(&value, "dictionary");
+                                    let Some(&idx) = dict_index_ref.get(&title) else {
+                                        continue;
+                                    };
+                                    idx
+                                };
+                            let raw_path = string_field(&value, "path");
+                            let Some(media_path) = safe_media_path(&raw_path) else {
+                                continue;
+                            };
+                            let Some(data) = media_bytes(&value, &blobs) else {
+                                skipped_media_ref
+                                    .lock()
+                                    .unwrap()
+                                    .push((dict_titles_ref[dict_idx].clone(), media_path));
+                                continue;
+                            };
+                            let mut target = dict_dirs_ref[dict_idx].clone();
+                            for part in media_path.split('/') {
+                                target.push(part);
+                            }
+                            if let Err(err) = fs::write(&target, &data) {
+                                if err.kind() == io::ErrorKind::NotFound {
+                                    if let Some(parent) = target.parent() {
+                                        if let Err(e) = fs::create_dir_all(parent) {
+                                            let mut slot = first_err_ref.lock().unwrap();
+                                            if slot.is_none() {
+                                                *slot = Some(io_msg(e));
+                                            }
+                                            return;
+                                        }
+                                    }
+                                    if let Err(e) = fs::write(&target, &data) {
+                                        let mut slot = first_err_ref.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(io_msg(e));
+                                        }
+                                        return;
+                                    }
+                                } else {
+                                    let mut slot = first_err_ref.lock().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(io_msg(err));
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            let mut stmt = conn
+                .prepare("SELECT data, file_ids FROM object_data WHERE object_store_id = ?")
+                .map_err(io_msg)?;
+            let mut rows = stmt.query([media_store_id]).map_err(io_msg)?;
+            let mut slab = Vec::with_capacity(256 * 1024);
+            let mut batch_rows = Vec::with_capacity(BATCH_SIZE);
+            while let Some(row) = rows.next().map_err(io_msg)? {
+                let data_range = match row.get_ref(0).map_err(io_msg)? {
+                    ValueRef::Blob(b) | ValueRef::Text(b) => {
+                        let s = slab.len();
+                        slab.extend_from_slice(b);
+                        Some((s, slab.len()))
+                    }
+                    ValueRef::Integer(i) => {
+                        let s = slab.len();
+                        use std::io::Write as _;
+                        let _ = write!(slab, "{i}");
+                        Some((s, slab.len()))
+                    }
+                    _ => None,
                 };
-                let raw_path = string_field(&value, "path");
-                let Some(media_path) = safe_media_path(&raw_path) else {
-                    return Ok(());
-                };
-                let Some(data) = media_bytes(&value, &blobs) else {
-                    log(&format!(
-                        "  skipping media without content: {} {media_path}",
-                        dict_titles[dict_idx]
-                    ));
-                    return Ok(());
-                };
-                let mut target = dict_dirs[dict_idx].clone();
-                for part in media_path.split('/') {
-                    target.push(part);
-                }
-                if let Some(parent) = target.parent() {
-                    if !created_dirs.contains(parent) {
-                        fs::create_dir_all(parent).map_err(io_msg)?;
-                        created_dirs.insert(parent.to_path_buf());
+                let fid_start = slab.len();
+                match row.get_ref(1).map_err(io_msg)? {
+                    ValueRef::Null => {}
+                    ValueRef::Text(b) | ValueRef::Blob(b) if b.is_empty() => {}
+                    other => {
+                        let s = text_from_ref(other);
+                        slab.extend_from_slice(s.as_bytes());
                     }
                 }
-                fs::write(&target, &data).map_err(io_msg)?;
+                let fid_end = slab.len();
+                batch_rows.push((data_range, fid_start, fid_end));
                 print_count(log, &mut total_done);
-                Ok(())
-            },
-        )?;
+                if batch_rows.len() >= BATCH_SIZE {
+                    let full = RawSlabBatch {
+                        slab: std::mem::replace(&mut slab, Vec::with_capacity(256 * 1024)),
+                        rows: std::mem::replace(&mut batch_rows, Vec::with_capacity(BATCH_SIZE)),
+                    };
+                    if tx.send(full).is_err() {
+                        break;
+                    }
+                }
+            }
+            if !batch_rows.is_empty() {
+                let _ = tx.send(RawSlabBatch {
+                    slab,
+                    rows: batch_rows,
+                });
+            }
+            drop(tx);
+            Ok(())
+        });
+
+        for (title, media_path) in skipped_media.into_inner().unwrap() {
+            log(&format!(
+                "  skipping media without content: {title} {media_path}"
+            ));
+        }
+        read_res?;
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
     }
 
     // Build one ZIP per dictionary in parallel, streaming files with low memory.
