@@ -1109,11 +1109,11 @@ type WriteBankFn = fn(&mut Vec<u8>, &JsValue, &[JsValue]) -> io::Result<()>;
 
 fn zip_bank(table_name: &str) -> Option<(&'static str, WriteBankFn)> {
     match table_name {
-        "terms" => Some(("term_bank_1.json", write_term_bank_row)),
-        "termMeta" => Some(("term_meta_bank_1.json", write_term_meta_bank_row)),
-        "kanji" => Some(("kanji_bank_1.json", write_kanji_bank_row)),
-        "kanjiMeta" => Some(("kanji_meta_bank_1.json", write_kanji_meta_bank_row)),
-        "tagMeta" => Some(("tag_bank_1.json", write_tag_bank_row)),
+        "terms" => Some(("term_bank", write_term_bank_row)),
+        "termMeta" => Some(("term_meta_bank", write_term_meta_bank_row)),
+        "kanji" => Some(("kanji_bank", write_kanji_bank_row)),
+        "kanjiMeta" => Some(("kanji_meta_bank", write_kanji_meta_bank_row)),
+        "tagMeta" => Some(("tag_bank", write_tag_bank_row)),
         _ => None,
     }
 }
@@ -1326,21 +1326,50 @@ fn python_repr_str(text: &str) -> String {
     format!("'{text}'")
 }
 
+const MAX_BANK_ROWS: usize = 10_000;
+
 struct BankWriter {
+    dir: PathBuf,
+    prefix: &'static str,
+    bank_index: usize,
     file: BufWriter<File>,
     count: usize,
 }
 
 impl BankWriter {
-    fn create(path: &Path) -> io::Result<Self> {
+    fn open_file(dir: &Path, prefix: &str, bank_index: usize) -> io::Result<BufWriter<File>> {
+        let path = dir.join(format!("{prefix}_{bank_index}.json"));
         let mut file = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
         file.write_all(b"[")?;
-        Ok(Self { file, count: 0 })
+        Ok(file)
+    }
+
+    fn create(dir: PathBuf, prefix: &'static str) -> io::Result<Self> {
+        let file = Self::open_file(&dir, prefix, 1)?;
+        Ok(Self {
+            dir,
+            prefix,
+            bank_index: 1,
+            file,
+            count: 0,
+        })
+    }
+
+    fn rotate(&mut self) -> Result<(), String> {
+        self.file.write_all(b"]").map_err(io_msg)?;
+        self.file.flush().map_err(io_msg)?;
+        self.bank_index += 1;
+        self.file = Self::open_file(&self.dir, self.prefix, self.bank_index).map_err(io_msg)?;
+        self.count = 0;
+        Ok(())
     }
 
     fn add_raw_batch(&mut self, buf: &[u8], count: usize) -> Result<(), String> {
         if count == 0 {
             return Ok(());
+        }
+        if self.count >= MAX_BANK_ROWS {
+            self.rotate()?;
         }
         if self.count > 0 {
             self.file.write_all(b",").map_err(io_msg)?;
@@ -1895,7 +1924,7 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
         local_bufs: &mut [(Vec<u8>, usize)],
         writers: &Mutex<Vec<Option<BankWriter>>>,
         dict_dirs: &[PathBuf],
-        bank_file: &str,
+        bank_prefix: &'static str,
     ) -> Result<(), String> {
         let mut guard = writers.lock().unwrap();
         for (dict_idx, (buf, count)) in local_bufs.iter_mut().enumerate() {
@@ -1903,7 +1932,7 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
                 continue;
             }
             if guard[dict_idx].is_none() {
-                let writer = BankWriter::create(&dict_dirs[dict_idx].join(bank_file))
+                let writer = BankWriter::create(dict_dirs[dict_idx].clone(), bank_prefix)
                     .map_err(io_msg)?;
                 guard[dict_idx] = Some(writer);
             }
@@ -2756,6 +2785,23 @@ mod tests {
         assert_eq!(
             text,
             r#"["test","",null,"",0,[{"type":"structured-content","content":[{"tag":"img","path":"a.png","width":100,"height":80},{"tag":"img","path":"b.png","width":50,"height":40}]},{"type":"image","path":"c.png","preferredWidth":120}],1,""]"#
+        );
+    }
+
+    #[test]
+    fn bank_writer_rotates_after_max_rows() {
+        let dir = make_work_dir(&std::env::temp_dir()).unwrap();
+        let mut writer = BankWriter::create(dir.path.clone(), "term_bank").unwrap();
+        writer.add_raw_batch(b"1", MAX_BANK_ROWS).unwrap();
+        writer.add_raw_batch(b"2,3", 2).unwrap();
+        writer.close().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path.join("term_bank_1.json")).unwrap(),
+            "[1]"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path.join("term_bank_2.json")).unwrap(),
+            "[2,3]"
         );
     }
 }

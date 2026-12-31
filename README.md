@@ -1,19 +1,29 @@
 # yomitan-extract
 
-Export and import your Yomitan dictionaries directly from Firefox-based browser profiles without high memory use.
+Export and import your Yomitan dictionaries directly from Firefox-based browser profiles — **orders of magnitude faster** than Yomitan's built-in export/import and without high memory use.
 
-Yomitan's **Export Dictionary Collection** and **Import Dictionary Collection**
-build and process the whole collection in memory. With many or large
-dictionaries this can run out of RAM. This tool reads and writes Yomitan's
-IndexedDB SQLite database directly from the browser profile files, streaming
-one row at a time. It can:
+Yomitan's native **Export Dictionary Collection**, **Import Dictionary Collection**,
+and ZIP **Import** run inside the browser's JavaScript/IndexedDB layer,
+serializing or parsing huge collections in memory and issuing millions of
+individual IndexedDB requests. With many or large dictionaries, this can take
+hours, stall, or run out of RAM.
 
-- **Export** one importable Yomitan dictionary ZIP per dictionary,
+This tool reads and writes Yomitan's IndexedDB SQLite database directly from
+the browser profile files in native multi-threaded Rust, streaming rows in
+bounded batches. It can:
+
+- **Export** one importable Yomitan dictionary ZIP per dictionary (chunked into 10,000-entry bank files),
 - **Export** one Dexie collection JSON file (in the same format as Yomitan's own export), or
 - **Import** a collection JSON file directly into a Firefox-based browser's Yomitan database.
 
-It is a small native program, written in Rust. It has a window interface, so
-you can just double-click it.
+## Why it is way faster than Yomitan's built-in tools
+
+- **Bypasses browser JS and IndexedDB IPC:** Reads and writes the underlying SQLite database directly instead of going through WebExtension IndexedDB transactions and JS `JSON.parse`/`JSON.stringify` over gigabyte-scale payloads.
+- **Multi-threaded encoding/decoding:** Decodes Snappy-compressed structured clones and encodes Gecko IndexedDB keys/indexes in parallel across CPU cores.
+- **Bulk SQLite loading:** Direct import writes into a single SQLite transaction with secondary indexes and triggers deferred until after all rows are inserted, avoiding per-row index overhead on millions of entries.
+- **Low, flat memory use:** Streams rows in small batches instead of holding the entire collection in RAM.
+
+It is a small native program with a window interface, so you can just double-click it.
 
 ## Download
 
@@ -95,7 +105,12 @@ With no arguments, the window opens when a display is available.
 
 ## Restore or move the dictionaries
 
-### Fast direct import (recommended for large collections)
+### Fast direct import (recommended)
+
+**Use `yomitan-extract` to import the collection JSON instead of Yomitan's
+built-in Import Dictionary Collection.** Yomitan's native collection importer
+parses the entire JSON file in browser memory, so large collections hit the
+same out-of-memory / freezing issues as its native exporter.
 
 1. Install Yomitan in the target Firefox-based browser and open it at least
    once so it creates its empty IndexedDB database, then **close the browser**.
@@ -105,17 +120,23 @@ With no arguments, the window opens when a display is available.
 3. Reopen the browser. This replaces the target Yomitan dictionary database
    with the contents of the collection JSON file.
 
-### Importing through Yomitan's UI
+### Importing through Yomitan's UI (use individual ZIPs)
 
-- **Collection JSON:** Import in Yomitan with **Settings > Backup > Import
-  Dictionary Collection** (or drag it into the dictionary list). It uses the
-  same format as Yomitan's own export.
-- **Individual ZIPs (`--zips`):** Import each ZIP in Yomitan with
-  **Settings > Dictionaries > Import** (or drag it into the dictionary list),
-  for example dictionary by dictionary. Each ZIP contains `index.json`, the
-  term/kanji/tag banks, `styles.css`, and images. The tool uses a temporary
-  folder next to the output folder while it builds the ZIPs, and removes it
-  when finished.
+If you need to import into the new browser using Yomitan's native UI (for
+example, on a Chromium-based browser, or when moving only a few dictionaries),
+**export individual dictionary ZIPs (`--zips`) instead of a collection JSON**
+so Yomitan doesn't have to load the entire collection into memory at once:
+
+- **Individual ZIPs (`--zips`, recommended for native UI import):** Import each
+  ZIP in Yomitan with **Settings > Dictionaries > Import** (or drag it into the
+  dictionary list), dictionary by dictionary or in small batches. Each ZIP
+  contains `index.json`, chunked 10,000-entry term/kanji/tag banks,
+  `styles.css`, and images. The tool uses a temporary folder next to the output
+  folder while it builds the ZIPs, and removes it when finished.
+- **Collection JSON (only for small collections):** Can be imported in Yomitan
+  with **Settings > Backup > Import Dictionary Collection**, though for anything
+  large, importing with `yomitan-extract --import` or using individual ZIPs is
+  much more reliable.
 
 ## Notes
 
