@@ -136,10 +136,11 @@ const MAX_LENGTH: usize = (1 << 30) - 2;
 
 const FRAME_HEADER: [u8; 10] = [0xff, 0x06, 0x00, 0x00, b's', b'N', b'a', b'P', b'p', b'Y'];
 
-/// Decompress the Firefox snappy container (frame header) or raw snappy data.
-fn uncompress(raw: &[u8]) -> Result<Vec<u8>> {
+/// Decompress the Firefox snappy container (frame header) or raw snappy data into `out`.
+fn uncompress_into(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    let mut decoder = snap::raw::Decoder::new();
     if raw.starts_with(&FRAME_HEADER) {
-        let mut out = Vec::new();
         let mut pos = FRAME_HEADER.len();
         while pos < raw.len() {
             if pos + 8 > raw.len() {
@@ -155,48 +156,58 @@ fn uncompress(raw: &[u8]) -> Result<Vec<u8>> {
             if is_uncompressed != 0 {
                 out.extend_from_slice(payload);
             } else {
-                let mut decoder = snap::raw::Decoder::new();
-                let chunk = decoder
-                    .decompress_vec(payload)
+                let len = snap::raw::decompress_len(payload)
                     .map_err(|e| format!("Failed to decompress: {e}"))?;
-                out.extend_from_slice(&chunk);
+                let old_len = out.len();
+                out.resize(old_len + len, 0);
+                let written = decoder
+                    .decompress(payload, &mut out[old_len..])
+                    .map_err(|e| format!("Failed to decompress: {e}"))?;
+                out.truncate(old_len + written);
             }
             pos += block_size + 4;
         }
-        Ok(out)
+        Ok(())
     } else {
-        let mut decoder = snap::raw::Decoder::new();
-        decoder
-            .decompress_vec(raw)
-            .map_err(|e| format!("Failed to decompress: {e}"))
+        let len =
+            snap::raw::decompress_len(raw).map_err(|e| format!("Failed to decompress: {e}"))?;
+        out.resize(len, 0);
+        let written = decoder
+            .decompress(raw, out)
+            .map_err(|e| format!("Failed to decompress: {e}"))?;
+        out.truncate(written);
+        Ok(())
     }
 }
 
-/// Decode a structured clone value stored in an IndexedDB record.
-pub fn decode_value(raw: &[u8]) -> Result<JsValue> {
-    let data = uncompress(raw)?;
+/// Decode a structured clone value stored in an IndexedDB record, reusing `scratch`.
+pub fn decode_value_with_scratch(raw: &[u8], scratch: &mut Vec<u8>) -> Result<JsValue> {
+    uncompress_into(raw, scratch)?;
     let mut decoder = Decoder {
-        buf: data,
+        buf: scratch.as_slice(),
         pos: 0,
-        all: Vec::new(),
+        all: Vec::with_capacity(16),
     };
     decoder.decode_top()
 }
 
+/// Decode a structured clone value stored in an IndexedDB record.
+pub fn decode_value(raw: &[u8]) -> Result<JsValue> {
+    let mut scratch = Vec::new();
+    decode_value_with_scratch(raw, &mut scratch)
+}
+
 pub fn decode_key(raw: &[u8]) -> Result<JsValue> {
-    let mut decoder = KeyDecoder {
-        buf: raw.to_vec(),
-        pos: 0,
-    };
+    let mut decoder = KeyDecoder { buf: raw, pos: 0 };
     decoder.decode_key()
 }
 
-struct KeyDecoder {
-    buf: Vec<u8>,
+struct KeyDecoder<'a> {
+    buf: &'a [u8],
     pos: usize,
 }
 
-impl KeyDecoder {
+impl<'a> KeyDecoder<'a> {
     fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
@@ -336,13 +347,13 @@ impl KeyDecoder {
     }
 }
 
-struct Decoder {
-    buf: Vec<u8>,
+struct Decoder<'a> {
+    buf: &'a [u8],
     pos: usize,
     all: Vec<JsValue>,
 }
 
-impl Decoder {
+impl<'a> Decoder<'a> {
     fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
@@ -418,15 +429,28 @@ impl Decoder {
             return Err("Bad serialized string length".into());
         }
         if latin1 {
-            let bytes = self.read_bytes(number_chars)?.to_vec();
-            Ok(bytes.iter().map(|&b| b as char).collect())
+            let bytes = self.read_bytes(number_chars)?;
+            if bytes.is_ascii() {
+                // SAFETY: `is_ascii()` guarantees every byte is valid UTF-8.
+                Ok(unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned())
+            } else {
+                let mut s = String::with_capacity(number_chars * 2);
+                for &b in bytes {
+                    s.push(b as char);
+                }
+                Ok(s)
+            }
         } else {
-            let bytes = self.read_bytes(number_chars * 2)?.to_vec();
-            let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            Ok(String::from_utf16_lossy(&units))
+            let bytes = self.read_bytes(number_chars * 2)?;
+            let mut s = String::with_capacity(number_chars * 2);
+            for result in char::decode_utf16(
+                bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]])),
+            ) {
+                s.push(result.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            Ok(s)
         }
     }
 

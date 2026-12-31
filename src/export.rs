@@ -1,8 +1,10 @@
 //! Writes the Yomitan dictionary collection JSON or one ZIP per dictionary.
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -46,6 +48,9 @@ pub fn connect_snapshot(sqlite_path: &Path) -> Result<Connection, String> {
     })?;
     let setup = (|| -> rusqlite::Result<()> {
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        let _ = conn.execute_batch(
+            "PRAGMA cache_size = -65536; PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY;",
+        );
         conn.execute_batch("BEGIN")?;
         conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))?;
         Ok(())
@@ -118,18 +123,24 @@ fn load_blob_files(sqlite_path: &Path, file_ids: &str) -> Vec<JsValue> {
     blobs
 }
 
-fn decode_row(
+fn decode_row_with_scratch(
     raw_key: &[u8],
     raw_data: Option<&[u8]>,
     file_ids: &str,
     sqlite_path: &Path,
+    need_key: bool,
+    scratch: &mut Vec<u8>,
 ) -> (JsValue, JsValue, Vec<JsValue>) {
-    let key = match gecko::decode_key(raw_key) {
-        Ok(k) => k,
-        Err(_) => JsValue::Bytes(raw_key.to_vec()),
+    let key = if need_key {
+        match gecko::decode_key(raw_key) {
+            Ok(k) => k,
+            Err(_) => JsValue::Bytes(raw_key.to_vec()),
+        }
+    } else {
+        JsValue::Null
     };
     let mut value = match raw_data {
-        Some(bytes) => match gecko::decode_value(bytes) {
+        Some(bytes) => match gecko::decode_value_with_scratch(bytes, scratch) {
             Ok(v) => v,
             Err(_) => JsValue::Bytes(bytes.to_vec()),
         },
@@ -150,29 +161,63 @@ fn for_each_row(
     conn: &Connection,
     store_id: i64,
     sqlite_path: &Path,
+    need_key: bool,
+    order_by_key: bool,
     mut f: impl FnMut(JsValue, JsValue, Vec<JsValue>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT key, data, file_ids FROM object_data WHERE object_store_id = ? ORDER BY key",
-        )
-        .map_err(io_msg)?;
+    let sql = if order_by_key {
+        "SELECT key, data, file_ids FROM object_data WHERE object_store_id = ? ORDER BY key"
+    } else {
+        "SELECT key, data, file_ids FROM object_data WHERE object_store_id = ?"
+    };
+    let mut stmt = conn.prepare(sql).map_err(io_msg)?;
     let mut rows = stmt.query([store_id]).map_err(io_msg)?;
+    let mut int_key_buf = Vec::new();
+    let mut int_data_buf = Vec::new();
+    let mut scratch = Vec::new();
     while let Some(row) = rows.next().map_err(io_msg)? {
-        let raw_key = match row.get_ref(0).map_err(io_msg)? {
-            ValueRef::Blob(b) => b.to_vec(),
-            ValueRef::Text(b) => b.to_vec(),
-            ValueRef::Integer(i) => i.to_string().into_bytes(),
-            _ => Vec::new(),
+        let raw_key: &[u8] = if need_key {
+            match row.get_ref(0).map_err(io_msg)? {
+                ValueRef::Blob(b) | ValueRef::Text(b) => b,
+                ValueRef::Integer(i) => {
+                    int_key_buf.clear();
+                    use std::io::Write as _;
+                    let _ = write!(int_key_buf, "{i}");
+                    &int_key_buf
+                }
+                _ => &[],
+            }
+        } else {
+            &[]
         };
-        let raw_data = match row.get_ref(1).map_err(io_msg)? {
-            ValueRef::Blob(b) => Some(b.to_vec()),
-            ValueRef::Text(b) => Some(b.to_vec()),
-            ValueRef::Integer(i) => Some(i.to_string().into_bytes()),
+        let raw_data: Option<&[u8]> = match row.get_ref(1).map_err(io_msg)? {
+            ValueRef::Blob(b) | ValueRef::Text(b) => Some(b),
+            ValueRef::Integer(i) => {
+                int_data_buf.clear();
+                use std::io::Write as _;
+                let _ = write!(int_data_buf, "{i}");
+                Some(&int_data_buf)
+            }
             _ => None,
         };
-        let file_ids = text_from_ref(row.get_ref(2).map_err(io_msg)?);
-        let (key, value, blobs) = decode_row(&raw_key, raw_data.as_deref(), &file_ids, sqlite_path);
+        let file_ids_ref = row.get_ref(2).map_err(io_msg)?;
+        let file_ids_owned: String;
+        let file_ids: &str = match file_ids_ref {
+            ValueRef::Null => "",
+            ValueRef::Text(b) | ValueRef::Blob(b) if b.is_empty() => "",
+            other => {
+                file_ids_owned = text_from_ref(other);
+                &file_ids_owned
+            }
+        };
+        let (key, value, blobs) = decode_row_with_scratch(
+            raw_key,
+            raw_data,
+            file_ids,
+            sqlite_path,
+            need_key,
+            &mut scratch,
+        );
         f(key, value, blobs)?;
     }
     Ok(())
@@ -498,6 +543,300 @@ fn string_field_default(row: &JsValue, name: &str, default: &str) -> String {
     }
 }
 
+fn borrow_string_field<'a>(row: &'a JsValue, name: &str) -> Option<&'a str> {
+    match row.get(name) {
+        Some(JsValue::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn is_js_undefined(value: &JsValue, blobs: &[JsValue]) -> bool {
+    match value {
+        JsValue::Undefined => true,
+        JsValue::Blob { index } => resolve_blob(*index, blobs)
+            .is_some_and(|resolved| is_js_undefined(resolved, blobs)),
+        _ => false,
+    }
+}
+
+fn write_js_value<W: Write>(
+    out: &mut W,
+    value: Option<&JsValue>,
+    blobs: &[JsValue],
+) -> io::Result<()> {
+    let Some(value) = value else {
+        return out.write_all(b"null");
+    };
+    match value {
+        JsValue::Null | JsValue::Undefined => out.write_all(b"null"),
+        JsValue::Bool(b) => out.write_all(if *b { b"true" } else { b"false" }),
+        JsValue::Int(i) => serde_json::to_writer(&mut *out, i).map_err(io::Error::other),
+        JsValue::BigInt(i) => {
+            if let Ok(v) = i64::try_from(*i) {
+                serde_json::to_writer(&mut *out, &v).map_err(io::Error::other)
+            } else {
+                let n = Number::from_f64(*i as f64).unwrap_or_else(|| 0.into());
+                serde_json::to_writer(&mut *out, &n).map_err(io::Error::other)
+            }
+        }
+        JsValue::Float(f) => {
+            if let Some(n) = Number::from_f64(*f) {
+                serde_json::to_writer(&mut *out, &n).map_err(io::Error::other)
+            } else {
+                out.write_all(b"null")
+            }
+        }
+        JsValue::Str(s) => serde_json::to_writer(&mut *out, s).map_err(io::Error::other),
+        JsValue::Bytes(bytes) => {
+            let encoded = b64(bytes);
+            serde_json::to_writer(&mut *out, &encoded).map_err(io::Error::other)
+        }
+        JsValue::Date(ms) => {
+            let v = ms.round() as i64;
+            serde_json::to_writer(&mut *out, &v).map_err(io::Error::other)
+        }
+        JsValue::Array(items) | JsValue::Set(items) => {
+            out.write_all(b"[")?;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.write_all(b",")?;
+                }
+                write_js_value(out, Some(item), blobs)?;
+            }
+            out.write_all(b"]")
+        }
+        JsValue::Object(entries) => {
+            out.write_all(b"{")?;
+            let mut first = true;
+            for (key, item) in entries {
+                if is_js_undefined(item, blobs) {
+                    continue;
+                }
+                if !first {
+                    out.write_all(b",")?;
+                }
+                first = false;
+                serde_json::to_writer(&mut *out, key).map_err(io::Error::other)?;
+                out.write_all(b":")?;
+                write_js_value(out, Some(item), blobs)?;
+            }
+            out.write_all(b"}")
+        }
+        JsValue::Blob { index } => match resolve_blob(*index, blobs) {
+            Some(JsValue::Bytes(bytes)) => {
+                let encoded = b64(bytes);
+                serde_json::to_writer(&mut *out, &encoded).map_err(io::Error::other)
+            }
+            Some(other) => write_js_value(out, Some(other), blobs),
+            None => out.write_all(b"null"),
+        },
+        JsValue::RegExp { pattern, flags } => {
+            out.write_all(b"{\"source\":")?;
+            serde_json::to_writer(&mut *out, pattern).map_err(io::Error::other)?;
+            out.write_all(b",\"flags\":")?;
+            serde_json::to_writer(&mut *out, flags).map_err(io::Error::other)?;
+            out.write_all(b"}")
+        }
+        JsValue::Other(text) => serde_json::to_writer(&mut *out, text).map_err(io::Error::other),
+    }
+}
+
+fn write_string_field<W: Write>(out: &mut W, row: &JsValue, name: &str) -> io::Result<()> {
+    match row.get(name) {
+        None | Some(JsValue::Null) | Some(JsValue::Undefined) => out.write_all(b"\"\""),
+        Some(JsValue::Str(s)) => serde_json::to_writer(&mut *out, s).map_err(io::Error::other),
+        Some(_) => {
+            let s = string_field(row, name);
+            serde_json::to_writer(&mut *out, &s).map_err(io::Error::other)
+        }
+    }
+}
+
+fn write_number_field<W: Write>(out: &mut W, row: &JsValue, name: &str) -> io::Result<()> {
+    match row.get(name) {
+        Some(JsValue::Int(i)) => serde_json::to_writer(&mut *out, i).map_err(io::Error::other),
+        Some(JsValue::BigInt(i)) => {
+            if let Ok(v) = i64::try_from(*i) {
+                serde_json::to_writer(&mut *out, &v).map_err(io::Error::other)
+            } else if let Some(n) = Number::from_f64(*i as f64) {
+                serde_json::to_writer(&mut *out, &n).map_err(io::Error::other)
+            } else {
+                out.write_all(b"0")
+            }
+        }
+        Some(JsValue::Float(f)) => {
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= i64::MIN as f64
+                && *f <= i64::MAX as f64
+            {
+                let v = *f as i64;
+                serde_json::to_writer(&mut *out, &v).map_err(io::Error::other)
+            } else if let Some(n) = Number::from_f64(*f) {
+                serde_json::to_writer(&mut *out, &n).map_err(io::Error::other)
+            } else {
+                out.write_all(b"0")
+            }
+        }
+        Some(JsValue::Date(ms)) => {
+            let v = ms.round() as i64;
+            serde_json::to_writer(&mut *out, &v).map_err(io::Error::other)
+        }
+        _ => out.write_all(b"0"),
+    }
+}
+
+fn write_list_field<W: Write>(
+    out: &mut W,
+    row: &JsValue,
+    name: &str,
+    blobs: &[JsValue],
+) -> io::Result<()> {
+    match row.get(name) {
+        Some(v @ (JsValue::Array(_) | JsValue::Set(_))) => write_js_value(out, Some(v), blobs),
+        Some(JsValue::Blob { index }) => match resolve_blob(*index, blobs) {
+            Some(v @ (JsValue::Array(_) | JsValue::Set(_))) => write_js_value(out, Some(v), blobs),
+            _ => out.write_all(b"[]"),
+        },
+        _ => out.write_all(b"[]"),
+    }
+}
+
+fn write_dict_field<W: Write>(
+    out: &mut W,
+    row: &JsValue,
+    name: &str,
+    blobs: &[JsValue],
+) -> io::Result<()> {
+    match row.get(name) {
+        Some(v @ JsValue::Object(_)) => write_js_value(out, Some(v), blobs),
+        Some(JsValue::Blob { index }) => match resolve_blob(*index, blobs) {
+            Some(v @ JsValue::Object(_)) => write_js_value(out, Some(v), blobs),
+            _ => out.write_all(b"{}"),
+        },
+        _ => out.write_all(b"{}"),
+    }
+}
+
+fn write_term_bank_row<W: Write>(out: &mut W, row: &JsValue, blobs: &[JsValue]) -> io::Result<()> {
+    out.write_all(b"[")?;
+    write_string_field(out, row, "expression")?;
+    out.write_all(b",")?;
+    write_string_field(out, row, "reading")?;
+    out.write_all(b",")?;
+    match row.get("definitionTags") {
+        None | Some(JsValue::Null) | Some(JsValue::Undefined) => out.write_all(b"null")?,
+        Some(JsValue::Str(s)) => serde_json::to_writer(&mut *out, s).map_err(io::Error::other)?,
+        Some(_) => match field(row, "definitionTags", blobs) {
+            None | Some(Value::Null) => out.write_all(b"null")?,
+            Some(Value::String(s)) => {
+                serde_json::to_writer(&mut *out, &s).map_err(io::Error::other)?
+            }
+            Some(other) => {
+                let s = py_str(&other);
+                serde_json::to_writer(&mut *out, &s).map_err(io::Error::other)?;
+            }
+        },
+    }
+    out.write_all(b",")?;
+    write_string_field(out, row, "rules")?;
+    out.write_all(b",")?;
+    write_number_field(out, row, "score")?;
+    out.write_all(b",")?;
+    write_list_field(out, row, "glossary", blobs)?;
+    out.write_all(b",")?;
+    write_number_field(out, row, "sequence")?;
+    out.write_all(b",")?;
+    write_string_field(out, row, "termTags")?;
+    out.write_all(b"]")
+}
+
+fn write_term_meta_bank_row<W: Write>(
+    out: &mut W,
+    row: &JsValue,
+    blobs: &[JsValue],
+) -> io::Result<()> {
+    out.write_all(b"[")?;
+    write_string_field(out, row, "expression")?;
+    out.write_all(b",")?;
+    write_string_field(out, row, "mode")?;
+    out.write_all(b",")?;
+    match row.get("data") {
+        Some(v) if !is_js_undefined(v, blobs) => write_js_value(out, Some(v), blobs)?,
+        _ => out.write_all(b"null")?,
+    }
+    out.write_all(b"]")
+}
+
+fn write_kanji_bank_row<W: Write>(
+    out: &mut W,
+    row: &JsValue,
+    blobs: &[JsValue],
+) -> io::Result<()> {
+    out.write_all(b"[")?;
+    write_string_field(out, row, "character")?;
+    out.write_all(b",")?;
+    write_string_field(out, row, "onyomi")?;
+    out.write_all(b",")?;
+    write_string_field(out, row, "kunyomi")?;
+    out.write_all(b",")?;
+    write_string_field(out, row, "tags")?;
+    out.write_all(b",")?;
+    write_list_field(out, row, "meanings", blobs)?;
+    out.write_all(b",")?;
+    write_dict_field(out, row, "stats", blobs)?;
+    out.write_all(b"]")
+}
+
+fn write_kanji_meta_bank_row<W: Write>(
+    out: &mut W,
+    row: &JsValue,
+    blobs: &[JsValue],
+) -> io::Result<()> {
+    out.write_all(b"[")?;
+    write_string_field(out, row, "character")?;
+    out.write_all(b",")?;
+    write_string_field(out, row, "mode")?;
+    out.write_all(b",")?;
+    match row.get("data") {
+        Some(v) if !is_js_undefined(v, blobs) => write_js_value(out, Some(v), blobs)?,
+        _ => out.write_all(b"null")?,
+    }
+    out.write_all(b"]")
+}
+
+fn write_tag_bank_row<W: Write>(
+    out: &mut W,
+    row: &JsValue,
+    _blobs: &[JsValue],
+) -> io::Result<()> {
+    out.write_all(b"[")?;
+    write_string_field(out, row, "name")?;
+    out.write_all(b",")?;
+    write_string_field(out, row, "category")?;
+    out.write_all(b",")?;
+    write_number_field(out, row, "order")?;
+    out.write_all(b",")?;
+    write_string_field(out, row, "notes")?;
+    out.write_all(b",")?;
+    write_number_field(out, row, "score")?;
+    out.write_all(b"]")
+}
+
+type WriteBankFn = fn(&mut Vec<u8>, &JsValue, &[JsValue]) -> io::Result<()>;
+
+fn zip_bank(table_name: &str) -> Option<(&'static str, WriteBankFn)> {
+    match table_name {
+        "terms" => Some(("term_bank_1.json", write_term_bank_row)),
+        "termMeta" => Some(("term_meta_bank_1.json", write_term_meta_bank_row)),
+        "kanji" => Some(("kanji_bank_1.json", write_kanji_bank_row)),
+        "kanjiMeta" => Some(("kanji_meta_bank_1.json", write_kanji_meta_bank_row)),
+        "tagMeta" => Some(("tag_bank_1.json", write_tag_bank_row)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 fn number_value(value: &Value) -> Option<Number> {
     match value {
         Value::Number(n) => {
@@ -520,6 +859,7 @@ fn number_value(value: &Value) -> Option<Number> {
     }
 }
 
+#[cfg(test)]
 fn number_field(row: &JsValue, name: &str) -> Value {
     match field(row, name, &[]).as_ref().and_then(number_value) {
         Some(n) => Value::Number(n),
@@ -527,6 +867,7 @@ fn number_field(row: &JsValue, name: &str) -> Value {
     }
 }
 
+#[cfg(test)]
 fn list_field(row: &JsValue, name: &str, blobs: &[JsValue]) -> Vec<Value> {
     match field(row, name, blobs) {
         Some(Value::Array(items)) => items,
@@ -534,13 +875,7 @@ fn list_field(row: &JsValue, name: &str, blobs: &[JsValue]) -> Vec<Value> {
     }
 }
 
-fn dict_field(row: &JsValue, name: &str, blobs: &[JsValue]) -> Map<String, Value> {
-    match field(row, name, blobs) {
-        Some(Value::Object(map)) => map,
-        _ => Map::new(),
-    }
-}
-
+#[cfg(test)]
 fn term_bank_row(row: &JsValue, blobs: &[JsValue]) -> Value {
     let definition_tags = match field(row, "definitionTags", blobs) {
         None | Some(Value::Null) => Value::Null,
@@ -559,41 +894,7 @@ fn term_bank_row(row: &JsValue, blobs: &[JsValue]) -> Value {
     ])
 }
 
-fn term_meta_bank_row(row: &JsValue, blobs: &[JsValue]) -> Value {
-    let data = match field(row, "data", blobs) {
-        Some(v) => v,
-        None => Value::Null,
-    };
-    Value::Array(vec![
-        Value::String(string_field(row, "expression")),
-        Value::String(string_field(row, "mode")),
-        data,
-    ])
-}
-
-fn kanji_bank_row(row: &JsValue, blobs: &[JsValue]) -> Value {
-    Value::Array(vec![
-        Value::String(string_field(row, "character")),
-        Value::String(string_field(row, "onyomi")),
-        Value::String(string_field(row, "kunyomi")),
-        Value::String(string_field(row, "tags")),
-        Value::Array(list_field(row, "meanings", blobs)),
-        Value::Object(dict_field(row, "stats", blobs)),
-    ])
-}
-
-fn kanji_meta_bank_row(row: &JsValue, blobs: &[JsValue]) -> Value {
-    let data = match field(row, "data", blobs) {
-        Some(v) => v,
-        None => Value::Null,
-    };
-    Value::Array(vec![
-        Value::String(string_field(row, "character")),
-        Value::String(string_field(row, "mode")),
-        data,
-    ])
-}
-
+#[cfg(test)]
 fn tag_bank_row(row: &JsValue, blobs: &[JsValue]) -> Value {
     let _ = blobs;
     Value::Array(vec![
@@ -603,19 +904,6 @@ fn tag_bank_row(row: &JsValue, blobs: &[JsValue]) -> Value {
         Value::String(string_field(row, "notes")),
         number_field(row, "score"),
     ])
-}
-
-type BankFn = fn(&JsValue, &[JsValue]) -> Value;
-
-fn zip_bank(table_name: &str) -> Option<(&'static str, BankFn)> {
-    match table_name {
-        "terms" => Some(("term_bank_1.json", term_bank_row)),
-        "termMeta" => Some(("term_meta_bank_1.json", term_meta_bank_row)),
-        "kanji" => Some(("kanji_bank_1.json", kanji_bank_row)),
-        "kanjiMeta" => Some(("kanji_meta_bank_1.json", kanji_meta_bank_row)),
-        "tagMeta" => Some(("tag_bank_1.json", tag_bank_row)),
-        _ => None,
-    }
 }
 
 const INDEX_STRING_FIELDS: &[&str] = &[
@@ -768,12 +1056,15 @@ impl BankWriter {
         Ok(Self { file, count: 0 })
     }
 
-    fn add(&mut self, row: &Value) -> Result<(), String> {
+    fn add_raw_batch(&mut self, buf: &[u8], count: usize) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
         if self.count > 0 {
             self.file.write_all(b",").map_err(io_msg)?;
         }
-        serde_json::to_writer(&mut self.file, row).map_err(io_msg)?;
-        self.count += 1;
+        self.file.write_all(buf).map_err(io_msg)?;
+        self.count += count;
         Ok(())
     }
 
@@ -842,19 +1133,22 @@ fn zip_directory(dir: &Path, zip_path: &Path) -> Result<(), String> {
     ));
     let result = (|| -> Result<(), String> {
         let file = File::create(&tmp_zip).map_err(io_msg)?;
-        let mut writer = zip::ZipWriter::new(file);
+        let buffered = BufWriter::with_capacity(1024 * 1024, file);
+        let mut writer = zip::ZipWriter::new(buffered);
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(1))
             .large_file(true);
         let mut files = Vec::new();
         collect_files(dir, dir, &mut files).map_err(io_msg)?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
         for (arcname, path) in files {
             writer.start_file(arcname, options).map_err(io_msg)?;
-            let mut src = File::open(&path).map_err(io_msg)?;
+            let mut src = BufReader::with_capacity(1024 * 1024, File::open(&path).map_err(io_msg)?);
             io::copy(&mut src, &mut writer).map_err(io_msg)?;
         }
-        writer.finish().map_err(io_msg)?;
+        let mut buffered = writer.finish().map_err(io_msg)?;
+        buffered.flush().map_err(io_msg)?;
         replace_file(&tmp_zip, zip_path).map_err(io_msg)?;
         Ok(())
     })();
@@ -864,11 +1158,9 @@ fn zip_directory(dir: &Path, zip_path: &Path) -> Result<(), String> {
     result
 }
 
-fn finish_banks(
-    bank_handles: &mut std::collections::HashMap<(String, String), BankWriter>,
-) -> Result<(), String> {
-    for key in bank_handles.keys().cloned().collect::<Vec<_>>() {
-        if let Some(writer) = bank_handles.remove(&key) {
+fn finish_banks(writers: &mut [Option<BankWriter>]) -> Result<(), String> {
+    for slot in writers.iter_mut() {
+        if let Some(writer) = slot.take() {
             writer.close()?;
         }
     }
@@ -948,20 +1240,27 @@ pub fn export_collection(
             .map_err(io_msg)?;
             if let Some(store_id) = store_id_for(&stores, name) {
                 let mut written = 0usize;
-                for_each_row(&conn, store_id, sqlite_path, |key, value, blobs| {
-                    let row = if *inbound {
-                        encode_inbound_row(&value, &blobs)
-                    } else {
-                        encode_outbound_row(&key, &value, &blobs)
-                    };
-                    if written > 0 {
-                        out.write_all(b",").map_err(io_msg)?;
-                    }
-                    serde_json::to_writer(&mut out, &row).map_err(io_msg)?;
-                    written += 1;
-                    print_count(log, &mut total_done);
-                    Ok(())
-                })?;
+                for_each_row(
+                    &conn,
+                    store_id,
+                    sqlite_path,
+                    !*inbound,
+                    true,
+                    |key, value, blobs| {
+                        let row = if *inbound {
+                            encode_inbound_row(&value, &blobs)
+                        } else {
+                            encode_outbound_row(&key, &value, &blobs)
+                        };
+                        if written > 0 {
+                            out.write_all(b",").map_err(io_msg)?;
+                        }
+                        serde_json::to_writer(&mut out, &row).map_err(io_msg)?;
+                        written += 1;
+                        print_count(log, &mut total_done);
+                        Ok(())
+                    },
+                )?;
             }
             out.write_all(b"]}").map_err(io_msg)?;
         }
@@ -991,25 +1290,33 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
     // Read dictionary metadata (small) to know which titles exist.
     let mut dictionaries: Vec<(String, JsValue)> = Vec::new();
     if let Some(dict_store_id) = store_id_for(&stores, "dictionaries") {
-        for_each_row(&conn, dict_store_id, sqlite_path, |_key, value, _blobs| {
-            if !matches!(value, JsValue::Object(_)) {
-                return Ok(());
-            }
-            let title = string_field(&value, "title");
-            if title.is_empty() {
-                return Ok(());
-            }
-            dictionaries.push((title, value));
-            Ok(())
-        })?;
+        for_each_row(
+            &conn,
+            dict_store_id,
+            sqlite_path,
+            false,
+            true,
+            |_key, value, _blobs| {
+                if !matches!(value, JsValue::Object(_)) {
+                    return Ok(());
+                }
+                let title = string_field(&value, "title");
+                if title.is_empty() {
+                    return Ok(());
+                }
+                dictionaries.push((title, value));
+                Ok(())
+            },
+        )?;
     }
     if dictionaries.is_empty() {
         return Err("No dictionaries found in the Yomitan database.".into());
     }
 
-    let mut dict_dirs: std::collections::HashMap<String, PathBuf> =
-        std::collections::HashMap::new();
-    let mut dict_dir_list: Vec<String> = Vec::new();
+    let mut dict_index_by_title: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(dictionaries.len());
+    let mut dict_dirs: Vec<PathBuf> = Vec::with_capacity(dictionaries.len());
+    let mut dict_titles: Vec<String> = Vec::with_capacity(dictionaries.len());
     for (number, (title, meta)) in dictionaries.iter().enumerate() {
         let dir_path = work_dir.path.join(format!("d{}", number + 1));
         fs::create_dir_all(&dir_path).map_err(io_msg)?;
@@ -1023,8 +1330,9 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
         if !styles.is_empty() {
             fs::write(dir_path.join("styles.css"), styles.as_bytes()).map_err(io_msg)?;
         }
-        dict_dirs.insert(title.clone(), dir_path);
-        dict_dir_list.push(title.clone());
+        dict_index_by_title.insert(title.clone(), number);
+        dict_dirs.push(dir_path);
+        dict_titles.push(title.clone());
     }
 
     log(&format!(
@@ -1033,63 +1341,430 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
     ));
     let mut total_done: usize = 0;
     let mut unknown_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut bank_handles: std::collections::HashMap<(String, String), BankWriter> =
-        std::collections::HashMap::new();
+    let decode_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
 
-    let result = (|| -> Result<(), String> {
-        for (table_name, _schema, _inbound) in TABLES {
-            if *table_name == "dictionaries" || *table_name == "media" {
+    struct RawSlabBatch {
+        slab: Vec<u8>,
+        rows: Vec<(Option<(usize, usize)>, usize, usize)>,
+    }
+
+    const BATCH_SIZE: usize = 1024;
+    const ROWID_CHUNK_SIZE: i64 = 4096;
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_decoded_row(
+        value: &JsValue,
+        blobs: &[JsValue],
+        dict_index: &std::collections::HashMap<String, usize>,
+        new_unknown: &Mutex<Vec<String>>,
+        local_bufs: &mut [(Vec<u8>, usize)],
+        write_fn: WriteBankFn,
+    ) -> Result<(), String> {
+        if !matches!(value, JsValue::Object(_)) {
+            return Ok(());
+        }
+        let dict_idx = if let Some(title) = borrow_string_field(value, "dictionary") {
+            match dict_index.get(title) {
+                Some(&idx) => idx,
+                None => {
+                    new_unknown.lock().unwrap().push(title.to_string());
+                    return Ok(());
+                }
+            }
+        } else {
+            let title = string_field(value, "dictionary");
+            match dict_index.get(&title) {
+                Some(&idx) => idx,
+                None => {
+                    new_unknown.lock().unwrap().push(title);
+                    return Ok(());
+                }
+            }
+        };
+        let (buf, count) = &mut local_bufs[dict_idx];
+        if *count > 0 {
+            buf.push(b',');
+        }
+        write_fn(buf, value, blobs).map_err(io_msg)?;
+        *count += 1;
+        Ok(())
+    }
+
+    fn flush_local_bufs(
+        local_bufs: &mut [(Vec<u8>, usize)],
+        writers: &Mutex<Vec<Option<BankWriter>>>,
+        dict_dirs: &[PathBuf],
+        bank_file: &str,
+    ) -> Result<(), String> {
+        let mut guard = writers.lock().unwrap();
+        for (dict_idx, (buf, count)) in local_bufs.iter_mut().enumerate() {
+            if *count == 0 {
                 continue;
             }
-            let Some((bank_file, converter)) = zip_bank(table_name) else {
-                continue;
-            };
-            let Some(store_id) = store_id_for(&stores, table_name) else {
-                continue;
-            };
-            for_each_row(&conn, store_id, sqlite_path, |_key, value, blobs| {
-                if !matches!(value, JsValue::Object(_)) {
-                    return Ok(());
-                }
-                let title = string_field(&value, "dictionary");
-                let Some(dir_path) = dict_dirs.get(&title) else {
-                    if unknown_titles.insert(title.clone()) {
-                        log(&format!(
-                            "  skipping {table_name} rows for unknown dictionary {}",
-                            python_repr_str(&title)
-                        ));
-                    }
-                    return Ok(());
-                };
-                let key = (
-                    dir_path.to_string_lossy().into_owned(),
-                    (*table_name).to_string(),
-                );
-                if !bank_handles.contains_key(&key) {
-                    let writer = BankWriter::create(&dir_path.join(bank_file)).map_err(io_msg)?;
-                    bank_handles.insert(key.clone(), writer);
-                }
-                let row = converter(&value, &blobs);
-                if let Some(writer) = bank_handles.get_mut(&key) {
-                    writer.add(&row)?;
-                }
-                print_count(log, &mut total_done);
-                Ok(())
-            })?;
+            if guard[dict_idx].is_none() {
+                let writer = BankWriter::create(&dict_dirs[dict_idx].join(bank_file))
+                    .map_err(io_msg)?;
+                guard[dict_idx] = Some(writer);
+            }
+            if let Some(writer) = guard[dict_idx].as_mut() {
+                writer.add_raw_batch(buf, *count)?;
+            }
+            buf.clear();
+            *count = 0;
         }
+        Ok(())
+    }
 
-        // Close bank files. Empty banks are not written at all.
-        finish_banks(&mut bank_handles)?;
+    for (table_name, _schema, _inbound) in TABLES {
+        if *table_name == "dictionaries" || *table_name == "media" {
+            continue;
+        }
+        let Some((bank_file, write_fn)) = zip_bank(table_name) else {
+            continue;
+        };
+        let Some(store_id) = store_id_for(&stores, table_name) else {
+            continue;
+        };
 
-        // Media files go under their original dictionary paths.
-        if let Some(media_store_id) = store_id_for(&stores, "media") {
-            for_each_row(&conn, media_store_id, sqlite_path, |_key, value, blobs| {
+        let writers: Mutex<Vec<Option<BankWriter>>> =
+            Mutex::new((0..dict_dirs.len()).map(|_| None).collect());
+        let new_unknown: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+        let dict_index_ref = &dict_index_by_title;
+        let dict_dirs_ref = &dict_dirs;
+        let writers_ref = &writers;
+        let new_unknown_ref = &new_unknown;
+        let first_err_ref = &first_err;
+
+        // Probe rowid range: when available and large, each worker opens its own
+        // read-only SQLite connection and reads disjoint rowid chunks with zero
+        // cross-thread row copying.
+        let rowid_range: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT MIN(rowid), MAX(rowid) FROM object_data WHERE object_store_id = ?",
+                [store_id],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .ok()
+            .and_then(|(min_id, max_id)| match (min_id, max_id) {
+                (Some(lo), Some(hi)) if hi - lo >= ROWID_CHUNK_SIZE => Some((lo, hi)),
+                _ => None,
+            });
+
+        let read_res: Result<(), String> = if let Some((min_rowid, max_rowid)) = rowid_range {
+            let next_rowid = AtomicI64::new(min_rowid);
+            let next_rowid_ref = &next_rowid;
+            let (progress_tx, progress_rx) = mpsc::channel::<usize>();
+            std::thread::scope(|scope| {
+                for _ in 0..decode_workers {
+                    let progress_tx = progress_tx.clone();
+                    scope.spawn(move || {
+                        let worker_conn = match connect_snapshot(sqlite_path) {
+                            Ok(c) => c,
+                            Err(err) => {
+                                let mut slot = first_err_ref.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                return;
+                            }
+                        };
+                        let mut stmt = match worker_conn.prepare(
+                            "SELECT data, file_ids FROM object_data WHERE +object_store_id = ? AND rowid BETWEEN ? AND ?",
+                        ) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                let mut slot = first_err_ref.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(io_msg(err));
+                                }
+                                return;
+                            }
+                        };
+                        let mut local_bufs: Vec<(Vec<u8>, usize)> = (0..dict_dirs_ref.len())
+                            .map(|_| (Vec::with_capacity(64 * 1024), 0))
+                            .collect();
+                        let mut scratch = Vec::with_capacity(16 * 1024);
+                        let mut int_data_buf = Vec::new();
+                        loop {
+                            if first_err_ref.lock().unwrap().is_some() {
+                                break;
+                            }
+                            let start = next_rowid_ref.fetch_add(ROWID_CHUNK_SIZE, Ordering::Relaxed);
+                            if start > max_rowid {
+                                break;
+                            }
+                            let end = (start + ROWID_CHUNK_SIZE - 1).min(max_rowid);
+                            let mut rows = match stmt.query([store_id, start, end]) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    let mut slot = first_err_ref.lock().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(io_msg(err));
+                                    }
+                                    return;
+                                }
+                            };
+                            let mut chunk_count = 0usize;
+                            loop {
+                                let row = match rows.next() {
+                                    Ok(Some(r)) => r,
+                                    Ok(None) => break,
+                                    Err(err) => {
+                                        let mut slot = first_err_ref.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(io_msg(err));
+                                        }
+                                        return;
+                                    }
+                                };
+                                let raw_data: Option<&[u8]> = match row.get_ref(0) {
+                                    Ok(ValueRef::Blob(b) | ValueRef::Text(b)) => Some(b),
+                                    Ok(ValueRef::Integer(i)) => {
+                                        int_data_buf.clear();
+                                        use std::io::Write as _;
+                                        let _ = write!(int_data_buf, "{i}");
+                                        Some(&int_data_buf)
+                                    }
+                                    Ok(_) => None,
+                                    Err(err) => {
+                                        let mut slot = first_err_ref.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(io_msg(err));
+                                        }
+                                        return;
+                                    }
+                                };
+                                let file_ids_owned: String;
+                                let file_ids: &str = match row.get_ref(1) {
+                                    Ok(ValueRef::Null) => "",
+                                    Ok(ValueRef::Text(b) | ValueRef::Blob(b)) if b.is_empty() => "",
+                                    Ok(other) => {
+                                        file_ids_owned = text_from_ref(other);
+                                        &file_ids_owned
+                                    }
+                                    Err(err) => {
+                                        let mut slot = first_err_ref.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(io_msg(err));
+                                        }
+                                        return;
+                                    }
+                                };
+                                let (_key, value, blobs) = decode_row_with_scratch(
+                                    &[],
+                                    raw_data,
+                                    file_ids,
+                                    sqlite_path,
+                                    false,
+                                    &mut scratch,
+                                );
+                                if let Err(err) = process_decoded_row(
+                                    &value,
+                                    &blobs,
+                                    dict_index_ref,
+                                    new_unknown_ref,
+                                    &mut local_bufs,
+                                    write_fn,
+                                ) {
+                                    let mut slot = first_err_ref.lock().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    return;
+                                }
+                                chunk_count += 1;
+                            }
+                            if let Err(err) =
+                                flush_local_bufs(&mut local_bufs, writers_ref, dict_dirs_ref, bank_file)
+                            {
+                                let mut slot = first_err_ref.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                return;
+                            }
+                            if chunk_count > 0 {
+                                let _ = progress_tx.send(chunk_count);
+                            }
+                        }
+                    });
+                }
+                drop(progress_tx);
+                for count in progress_rx {
+                    for _ in 0..count {
+                        print_count(log, &mut total_done);
+                    }
+                }
+                Ok(())
+            })
+        } else {
+            let (tx, rx) = mpsc::sync_channel::<RawSlabBatch>(decode_workers * 2);
+            let rx = Mutex::new(rx);
+            let rx_ref = &rx;
+
+            std::thread::scope(|scope| {
+                for _ in 0..decode_workers {
+                    scope.spawn(move || {
+                        let mut local_bufs: Vec<(Vec<u8>, usize)> = (0..dict_dirs_ref.len())
+                            .map(|_| (Vec::with_capacity(64 * 1024), 0))
+                            .collect();
+                        let mut scratch = Vec::with_capacity(16 * 1024);
+                        loop {
+                            if first_err_ref.lock().unwrap().is_some() {
+                                break;
+                            }
+                            let batch = {
+                                let guard = rx_ref.lock().unwrap();
+                                guard.recv()
+                            };
+                            let Ok(batch) = batch else {
+                                break;
+                            };
+                            for (data_range, fid_start, fid_end) in batch.rows {
+                                let raw_data =
+                                    data_range.map(|(s, e)| &batch.slab[s..e]);
+                                let file_ids = std::str::from_utf8(&batch.slab[fid_start..fid_end])
+                                    .unwrap_or("");
+                                let (_key, value, blobs) = decode_row_with_scratch(
+                                    &[],
+                                    raw_data,
+                                    file_ids,
+                                    sqlite_path,
+                                    false,
+                                    &mut scratch,
+                                );
+                                if let Err(err) = process_decoded_row(
+                                    &value,
+                                    &blobs,
+                                    dict_index_ref,
+                                    new_unknown_ref,
+                                    &mut local_bufs,
+                                    write_fn,
+                                ) {
+                                    let mut slot = first_err_ref.lock().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    return;
+                                }
+                            }
+                            if let Err(err) =
+                                flush_local_bufs(&mut local_bufs, writers_ref, dict_dirs_ref, bank_file)
+                            {
+                                let mut slot = first_err_ref.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+
+                let mut stmt = conn
+                    .prepare("SELECT data, file_ids FROM object_data WHERE object_store_id = ?")
+                    .map_err(io_msg)?;
+                let mut rows = stmt.query([store_id]).map_err(io_msg)?;
+                let mut slab = Vec::with_capacity(256 * 1024);
+                let mut batch_rows = Vec::with_capacity(BATCH_SIZE);
+                while let Some(row) = rows.next().map_err(io_msg)? {
+                    let data_range = match row.get_ref(0).map_err(io_msg)? {
+                        ValueRef::Blob(b) | ValueRef::Text(b) => {
+                            let s = slab.len();
+                            slab.extend_from_slice(b);
+                            Some((s, slab.len()))
+                        }
+                        ValueRef::Integer(i) => {
+                            let s = slab.len();
+                            use std::io::Write as _;
+                            let _ = write!(slab, "{i}");
+                            Some((s, slab.len()))
+                        }
+                        _ => None,
+                    };
+                    let fid_start = slab.len();
+                    match row.get_ref(1).map_err(io_msg)? {
+                        ValueRef::Null => {}
+                        ValueRef::Text(b) | ValueRef::Blob(b) if b.is_empty() => {}
+                        other => {
+                            let s = text_from_ref(other);
+                            slab.extend_from_slice(s.as_bytes());
+                        }
+                    }
+                    let fid_end = slab.len();
+                    batch_rows.push((data_range, fid_start, fid_end));
+                    print_count(log, &mut total_done);
+                    if batch_rows.len() >= BATCH_SIZE {
+                        let full = RawSlabBatch {
+                            slab: std::mem::replace(&mut slab, Vec::with_capacity(256 * 1024)),
+                            rows: std::mem::replace(&mut batch_rows, Vec::with_capacity(BATCH_SIZE)),
+                        };
+                        if tx.send(full).is_err() {
+                            break;
+                        }
+                    }
+                }
+                if !batch_rows.is_empty() {
+                    let _ = tx.send(RawSlabBatch {
+                        slab,
+                        rows: batch_rows,
+                    });
+                }
+                drop(tx);
+                Ok(())
+            })
+        };
+
+        for title in new_unknown.into_inner().unwrap() {
+            if unknown_titles.insert(title.clone()) {
+                log(&format!(
+                    "  skipping {table_name} rows for unknown dictionary {}",
+                    python_repr_str(&title)
+                ));
+            }
+        }
+        let mut writers = writers.into_inner().unwrap();
+        if let Err(err) = read_res {
+            let _ = finish_banks(&mut writers);
+            return Err(err);
+        }
+        if let Some(err) = first_err.into_inner().unwrap() {
+            let _ = finish_banks(&mut writers);
+            return Err(err);
+        }
+        finish_banks(&mut writers)?;
+    }
+
+    // Media files go under their original dictionary paths.
+    if let Some(media_store_id) = store_id_for(&stores, "media") {
+        let mut created_dirs: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
+        for_each_row(
+            &conn,
+            media_store_id,
+            sqlite_path,
+            false,
+            false,
+            |_key, value, blobs| {
                 if !matches!(value, JsValue::Object(_)) {
                     return Ok(());
                 }
-                let title = string_field(&value, "dictionary");
-                let Some(dir_path) = dict_dirs.get(&title) else {
-                    return Ok(());
+                let dict_idx = if let Some(title) = borrow_string_field(&value, "dictionary") {
+                    let Some(&idx) = dict_index_by_title.get(title) else {
+                        return Ok(());
+                    };
+                    idx
+                } else {
+                    let title = string_field(&value, "dictionary");
+                    let Some(&idx) = dict_index_by_title.get(&title) else {
+                        return Ok(());
+                    };
+                    idx
                 };
                 let raw_path = string_field(&value, "path");
                 let Some(media_path) = safe_media_path(&raw_path) else {
@@ -1097,39 +1772,84 @@ pub fn export_zips(sqlite_path: &Path, output_dir: &Path, log: Logger) -> Result
                 };
                 let Some(data) = media_bytes(&value, &blobs) else {
                     log(&format!(
-                        "  skipping media without content: {title} {media_path}"
+                        "  skipping media without content: {} {media_path}",
+                        dict_titles[dict_idx]
                     ));
                     return Ok(());
                 };
-                let mut target = dir_path.clone();
+                let mut target = dict_dirs[dict_idx].clone();
                 for part in media_path.split('/') {
                     target.push(part);
                 }
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(io_msg)?;
+                    if !created_dirs.contains(parent) {
+                        fs::create_dir_all(parent).map_err(io_msg)?;
+                        created_dirs.insert(parent.to_path_buf());
+                    }
                 }
                 fs::write(&target, &data).map_err(io_msg)?;
                 print_count(log, &mut total_done);
                 Ok(())
-            })?;
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = result {
-        let _ = finish_banks(&mut bank_handles);
-        return Err(err);
+            },
+        )?;
     }
 
-    // Build one ZIP per dictionary, streaming files with low memory.
+    // Build one ZIP per dictionary in parallel, streaming files with low memory.
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let zip_jobs: Vec<(&str, &PathBuf, PathBuf)> = dict_titles
+        .iter()
+        .enumerate()
+        .map(|(idx, title)| {
+            let zip_name = safe_zip_name(title, &mut used_names);
+            let zip_path = output_dir.join(&zip_name);
+            (title.as_str(), &dict_dirs[idx], zip_path)
+        })
+        .collect();
+
+    let next_job = AtomicUsize::new(0);
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(zip_jobs.len())
+        .max(1);
+    let mut results: Vec<Option<Result<u64, String>>> = (0..zip_jobs.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next_job = &next_job;
+            let zip_jobs = &zip_jobs;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                    if idx >= zip_jobs.len() {
+                        break;
+                    }
+                    let (_, dir_path, zip_path) = &zip_jobs[idx];
+                    let res = zip_directory(dir_path, zip_path).map(|()| {
+                        fs::metadata(zip_path).map(|m| m.len()).unwrap_or(0)
+                    });
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            if let Ok(items) = handle.join() {
+                for (idx, res) in items {
+                    results[idx] = Some(res);
+                }
+            }
+        }
+    });
+
     let mut written = 0usize;
-    for title in &dict_dir_list {
-        let dir_path = &dict_dirs[title];
-        let zip_name = safe_zip_name(title, &mut used_names);
-        let zip_path = output_dir.join(&zip_name);
-        zip_directory(dir_path, &zip_path)?;
-        let size = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
+    for (idx, (title, _, zip_path)) in zip_jobs.iter().enumerate() {
+        let size = match results[idx].take() {
+            Some(Ok(size)) => size,
+            Some(Err(err)) => return Err(err),
+            None => return Err("ZIP worker exited unexpectedly.".into()),
+        };
         log(&format!(
             "Wrote {} for dictionary {} ({size} bytes).",
             zip_path.display(),
@@ -1306,6 +2026,12 @@ mod tests {
             compact(&term_bank_row(&row, &[])),
             r#"["日","ひ",null,"v1",-1,["a",{"x":1}],123,""]"#
         );
+        let mut streamed_term = Vec::new();
+        write_term_bank_row(&mut streamed_term, &row, &[]).unwrap();
+        assert_eq!(
+            String::from_utf8(streamed_term).unwrap(),
+            r#"["日","ひ",null,"v1",-1,["a",{"x":1}],123,""]"#
+        );
         let tag = JsValue::Object(vec![
             ("name".into(), JsValue::Str("n".into())),
             ("category".into(), JsValue::Str("c".into())),
@@ -1314,6 +2040,12 @@ mod tests {
             ("score".into(), JsValue::Int(-2)),
         ]);
         assert_eq!(compact(&tag_bank_row(&tag, &[])), r#"["n","c",5,"no",-2]"#);
+        let mut streamed_tag = Vec::new();
+        write_tag_bank_row(&mut streamed_tag, &tag, &[]).unwrap();
+        assert_eq!(
+            String::from_utf8(streamed_tag).unwrap(),
+            r#"["n","c",5,"no",-2]"#
+        );
     }
 
     #[test]
