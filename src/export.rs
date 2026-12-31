@@ -804,6 +804,15 @@ fn write_js_value<W: Write>(
     value: Option<&JsValue>,
     blobs: &[JsValue],
 ) -> io::Result<()> {
+    write_js_value_inner(out, value, blobs, false)
+}
+
+fn write_js_value_inner<W: Write>(
+    out: &mut W,
+    value: Option<&JsValue>,
+    blobs: &[JsValue],
+    sanitize_sc_img: bool,
+) -> io::Result<()> {
     let Some(value) = value else {
         return out.write_all(b"null");
     };
@@ -841,24 +850,52 @@ fn write_js_value<W: Write>(
                 if idx > 0 {
                     out.write_all(b",")?;
                 }
-                write_js_value(out, Some(item), blobs)?;
+                write_js_value_inner(out, Some(item), blobs, sanitize_sc_img)?;
             }
             out.write_all(b"]")
         }
         JsValue::Object(entries) => {
+            // Structured-content `img` nodes do not allow `preferredWidth` /
+            // `preferredHeight` in Yomitan's term-bank v3 schema (`width` / `height`
+            // are used instead).
+            let is_sc_img = sanitize_sc_img
+                && entries
+                    .iter()
+                    .any(|(k, v)| k == "tag" && matches!(v, JsValue::Str(s) if s == "img"));
+            let has_width = is_sc_img
+                && entries
+                    .iter()
+                    .any(|(k, v)| k == "width" && !is_js_undefined(v, blobs));
+            let has_height = is_sc_img
+                && entries
+                    .iter()
+                    .any(|(k, v)| k == "height" && !is_js_undefined(v, blobs));
             out.write_all(b"{")?;
             let mut first = true;
             for (key, item) in entries {
                 if is_js_undefined(item, blobs) {
                     continue;
                 }
+                let out_key: &str = if is_sc_img && key == "preferredWidth" {
+                    if has_width {
+                        continue;
+                    }
+                    "width"
+                } else if is_sc_img && key == "preferredHeight" {
+                    if has_height {
+                        continue;
+                    }
+                    "height"
+                } else {
+                    key.as_str()
+                };
                 if !first {
                     out.write_all(b",")?;
                 }
                 first = false;
-                serde_json::to_writer(&mut *out, key).map_err(io::Error::other)?;
+                serde_json::to_writer(&mut *out, out_key).map_err(io::Error::other)?;
                 out.write_all(b":")?;
-                write_js_value(out, Some(item), blobs)?;
+                write_js_value_inner(out, Some(item), blobs, sanitize_sc_img)?;
             }
             out.write_all(b"}")
         }
@@ -867,7 +904,7 @@ fn write_js_value<W: Write>(
                 let encoded = b64(bytes);
                 serde_json::to_writer(&mut *out, &encoded).map_err(io::Error::other)
             }
-            Some(other) => write_js_value(out, Some(other), blobs),
+            Some(other) => write_js_value_inner(out, Some(other), blobs, sanitize_sc_img),
             None => out.write_all(b"null"),
         },
         JsValue::RegExp { pattern, flags } => {
@@ -931,11 +968,16 @@ fn write_list_field<W: Write>(
     row: &JsValue,
     name: &str,
     blobs: &[JsValue],
+    sanitize_sc_img: bool,
 ) -> io::Result<()> {
     match row.get(name) {
-        Some(v @ (JsValue::Array(_) | JsValue::Set(_))) => write_js_value(out, Some(v), blobs),
+        Some(v @ (JsValue::Array(_) | JsValue::Set(_))) => {
+            write_js_value_inner(out, Some(v), blobs, sanitize_sc_img)
+        }
         Some(JsValue::Blob { index }) => match resolve_blob(*index, blobs) {
-            Some(v @ (JsValue::Array(_) | JsValue::Set(_))) => write_js_value(out, Some(v), blobs),
+            Some(v @ (JsValue::Array(_) | JsValue::Set(_))) => {
+                write_js_value_inner(out, Some(v), blobs, sanitize_sc_img)
+            }
             _ => out.write_all(b"[]"),
         },
         _ => out.write_all(b"[]"),
@@ -983,7 +1025,7 @@ fn write_term_bank_row<W: Write>(out: &mut W, row: &JsValue, blobs: &[JsValue]) 
     out.write_all(b",")?;
     write_number_field(out, row, "score")?;
     out.write_all(b",")?;
-    write_list_field(out, row, "glossary", blobs)?;
+    write_list_field(out, row, "glossary", blobs, true)?;
     out.write_all(b",")?;
     write_number_field(out, row, "sequence")?;
     out.write_all(b",")?;
@@ -1022,7 +1064,7 @@ fn write_kanji_bank_row<W: Write>(
     out.write_all(b",")?;
     write_string_field(out, row, "tags")?;
     out.write_all(b",")?;
-    write_list_field(out, row, "meanings", blobs)?;
+    write_list_field(out, row, "meanings", blobs, false)?;
     out.write_all(b",")?;
     write_dict_field(out, row, "stats", blobs)?;
     out.write_all(b"]")
@@ -2663,5 +2705,57 @@ mod tests {
             JsValue::Array(vec![JsValue::Int(300)]),
         )]);
         assert_eq!(media_bytes(&bad, &[]), None);
+    }
+
+    #[test]
+    fn sanitizes_structured_content_img_preferred_width() {
+        let row = JsValue::Object(vec![
+            ("expression".into(), JsValue::Str("test".into())),
+            ("reading".into(), JsValue::Str("".into())),
+            ("definitionTags".into(), JsValue::Null),
+            ("rules".into(), JsValue::Str("".into())),
+            ("score".into(), JsValue::Int(0)),
+            (
+                "glossary".into(),
+                JsValue::Array(vec![
+                    JsValue::Object(vec![
+                        ("type".into(), JsValue::Str("structured-content".into())),
+                        (
+                            "content".into(),
+                            JsValue::Array(vec![
+                                JsValue::Object(vec![
+                                    ("tag".into(), JsValue::Str("img".into())),
+                                    ("path".into(), JsValue::Str("a.png".into())),
+                                    ("preferredWidth".into(), JsValue::Int(100)),
+                                    ("preferredHeight".into(), JsValue::Int(80)),
+                                ]),
+                                JsValue::Object(vec![
+                                    ("tag".into(), JsValue::Str("img".into())),
+                                    ("path".into(), JsValue::Str("b.png".into())),
+                                    ("width".into(), JsValue::Int(50)),
+                                    ("preferredWidth".into(), JsValue::Int(100)),
+                                    ("height".into(), JsValue::Int(40)),
+                                    ("preferredHeight".into(), JsValue::Int(80)),
+                                ]),
+                            ]),
+                        ),
+                    ]),
+                    JsValue::Object(vec![
+                        ("type".into(), JsValue::Str("image".into())),
+                        ("path".into(), JsValue::Str("c.png".into())),
+                        ("preferredWidth".into(), JsValue::Int(120)),
+                    ]),
+                ]),
+            ),
+            ("sequence".into(), JsValue::Int(1)),
+            ("termTags".into(), JsValue::Str("".into())),
+        ]);
+        let mut out = Vec::new();
+        write_term_bank_row(&mut out, &row, &[]).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            r#"["test","",null,"",0,[{"type":"structured-content","content":[{"tag":"img","path":"a.png","width":100,"height":80},{"tag":"img","path":"b.png","width":50,"height":40}]},{"type":"image","path":"c.png","preferredWidth":120}],1,""]"#
+        );
     }
 }
